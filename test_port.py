@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""python3 test_port.py: apply to a made-up home, twice, then undo.
+
+Checks what would hurt most if it broke: losing config that was already there,
+writing twice, and an undo that does not restore the starting state.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+RULESYNC = Path.home() / ".local/state/harness-port/rulesync-53.1.0"
+ALL = "codex,opencode,antigravity,deepseek,grok,copilot,qwen,kimi,pi,hermes,cursor,trae,trae-cn"
+MINE = {"mcpServers": {"mine": {"command": "my-server", "args": []}}}
+HOOK = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "my-own-hook"}]}]}}
+EXISTING = {
+    ".codex/config.toml": '# my comment\nmodel = "x"\n\n[mcp_servers.mine]\ncommand = "my-server"\n',
+    ".codex/hooks.json": json.dumps(HOOK),
+    ".codex/AGENTS.md": "my own codex rule\n",
+    ".qwen/settings.json": json.dumps({**MINE, **HOOK, "theme": "mine"}),
+    ".gemini/config/mcp_config.json": json.dumps(MINE),
+    ".gemini/config/hooks.json": json.dumps({"mine": HOOK["hooks"]}),
+    ".gemini/antigravity-cli/settings.json": json.dumps({"permissions": {"allow": ["command(mine)"]}}),
+    ".config/opencode/opencode.jsonc": json.dumps({"mcp": {"servers": {"mine": {"type": "local", "command": ["my-server"]}}}, "theme": "mine"}),
+    ".kimi-code/config.toml": '# my comment\ndefault_model = "mine"\n\n[[hooks]]\nevent = "Stop"\ncommand = "my-own-hook"\n',
+    ".kimi-code/mcp.json": json.dumps(MINE), ".copilot/mcp-config.json": json.dumps(MINE),
+    ".cursor/mcp.json": json.dumps(MINE), ".cursor/hooks.json": json.dumps({"version": 1, "hooks": {"stop": [{"command": "my-own-hook"}]}}),
+    ".pi/agent/mcp.json": json.dumps(MINE), ".trae/hooks.json": json.dumps(HOOK),
+    ".hermes/config.yaml": "# my comment\nmodel: mine\nhooks: {}\n", ".hermes/SOUL.md": "I am Hermes\n",
+    ".agents/skills/taken/SKILL.md": "mine\n",
+}
+
+
+def put(home, rel, text):
+    f = home / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text if isinstance(text, str) else json.dumps(text))
+
+
+def snapshot(home):
+    return {str(f.relative_to(home)): os.readlink(f) if f.is_symlink() else f.read_bytes()
+            for f in home.rglob("*") if (f.is_symlink() or f.is_file()) and ".local/state" not in str(f)}
+
+
+def make(home):
+    project = home / "code/app"
+    key = re.sub(r"[^A-Za-z0-9]", "-", str(project))
+    put(home, "code/app/CLAUDE.local.md", "local rule " + "x" * 30_000)
+    put(home, ".claude/CLAUDE.md", "always answer in haiku form\n")
+    put(home, f".claude/projects/{key}/memory/MEMORY.md", "- [Note](note.md)\n")
+    put(home, ".claude/commands/ship.md", "---\ndescription: Ship it\n---\nShip $ARGUMENTS\n")
+    put(home, ".claude/skills/demo-skill/SKILL.md", "---\nname: demo-skill\ndescription: read logs\n---\nbody\n")
+    put(home, ".claude/skills/taken/SKILL.md", "---\nname: taken\ndescription: clash\n---\n")
+    put(home, ".claude/surprise.txt", "?")
+    put(home, ".claude.json", {"projects": {str(project): {"mcpServers": {"docs": {"command": "docs-server", "args": ["--x"]}}}}})
+    put(home, ".claude/settings.json", {
+        "newSetting": 1, "permissions": {"allow": ["Bash(brew list:*)", "Bash(git *)", "Bash(git commit -m ':*)"]},
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo START_HOOK_OK"}]}],
+                  "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command":
+                      "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); assert \"command\" in d[\"tool_input\"]; "
+                      "print(json.dumps({\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"TOOL_HOOK_OK\"}}))'"}]}]}})
+
+
+def port(home, *args):
+    r = subprocess.run([sys.executable, str(REPO / "port.py"), *args], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return r.stdout
+
+
+def hook(target, event, command, payload):
+    r = subprocess.run([sys.executable, str(REPO / "hook.py"), target, event, command], input=json.dumps(payload), capture_output=True, text=True)
+    return r.returncode, json.loads(r.stdout or "{}")
+
+
+def test_hooks():
+    ask = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}, "workspacePaths": ["/"], "result": "pushed"}
+    see = "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({\"hookSpecificOutput\":{\"additionalContext\":d[\"tool_name\"]+d[\"tool_input\"][\"command\"]+d[\"cwd\"]}}))'"
+    assert hook("antigravity", "PostToolUse", see, ask) == (0, {"overwriteResult": "pushed\n\nBashgit push/"})
+    assert hook("antigravity", "PreToolUse", "echo no >&2; exit 2", ask) == (0, {"decision": "deny", "reason": "no"})
+    assert hook("antigravity", "SessionStart", "echo hey", {})[1]["injectSteps"][0]["systemMessage"]["systemMessage"] == "hey"
+    assert hook("hermes", "PreToolUse", "echo no >&2; exit 2", {"tool_input": {"command": "x"}}) == (0, {"decision": "block", "reason": "no"})
+    assert hook("hermes", "SessionStart", "echo hey", {"extra": {"is_first_turn": True}}) == (0, {"context": "hey"})
+    assert hook("hermes", "SessionStart", "echo hey", {"extra": {"is_first_turn": False}}) == (0, {})
+    assert hook("kimi", "PostToolUse", see, {"tool_input": {"command": "ls"}, "tool_output": "a", "cwd": "/"})[1]["hookSpecificOutput"]["updatedToolOutput"] == "a\n\nBashls/"
+    assert hook("kimi", "PostToolUse", see, {"tool_input": {"command": "ls"}, "tool_output": "a" * 2000, "cwd": "/"}) == (0, {}), "would cut the result short"
+    assert hook("copilot", "SessionStart", "echo hey", {})[1]["additionalContext"] == "hey"
+    assert hook("codex", "PreToolUse", "exit 2", {"tool_input": {"command": "x"}})[0] == 2
+
+
+def test_apply_and_undo():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        make(home)
+        for rel, text in EXISTING.items():
+            put(home, rel, text)
+        if RULESYNC.exists():  # reuse the pinned binary instead of downloading 80 MB
+            (home / ".local/state/harness-port").mkdir(parents=True)
+            os.link(RULESYNC, home / ".local/state/harness-port" / RULESYNC.name) if RULESYNC.stat().st_dev == home.stat().st_dev else shutil.copy2(RULESYNC, home / ".local/state/harness-port")
+        start = snapshot(home)
+        plan = port(home, "plan", "--to", ALL)
+        assert snapshot(home) == start, "preview wrote something"
+        for expected in ("surprise.txt: UNKNOWN", "newSetting: UNKNOWN", "unbalanced quote"):
+            assert expected in plan, expected
+        port(home, "apply", "--no-plugins", "--to", ALL)
+        after = snapshot(home)
+        for rel, text in EXISTING.items():
+            now = (home / rel).read_text()
+            for word in ("my comment", "my-server", "my-own-hook", "mine", "my own codex rule", "I am Hermes"):
+                assert word not in text or word in now, f"{rel} lost '{word}'"
+        for rel in (".codex/AGENTS.md", ".gemini/GEMINI.md", ".hermes/SOUL.md", ".trae/user_rules/harness-port.md"):
+            text = (home / rel).read_text()
+            assert "haiku" in text and "memory/MEMORY.md" in text and "29 KB: list the headings" in text, rel
+        assert "auto_review" not in (home / ".codex/config.toml").read_text()
+        assert "brew list *" in (home / ".config/opencode/opencode.jsonc").read_text()
+        assert "docs-server" in (home / ".codex/config.toml").read_text()
+        assert not (home / ".agents/skills/taken").is_symlink() and (home / ".agents/skills/demo-skill").is_symlink()
+        assert not [k for k, v in after.items() if isinstance(v, bytes) and b"harness-port-" in v], "staging path leaked"
+        again = port(home, "apply", "--no-plugins", "--to", ALL)
+        assert snapshot(home) == after, "second apply changed something:\n" + again
+        port(home, "undo")
+        assert snapshot(home) == start, "undo did not restore the starting state"
+
+
+if __name__ == "__main__":
+    test_hooks()
+    test_apply_and_undo()
+    print("ok")

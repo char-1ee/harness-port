@@ -1,0 +1,76 @@
+# harness-port
+
+把这台 Mac 上的 Claude Code 配置一条命令接到其他编程智能体(coding agent)上,给自己用。
+
+适合的情况:Claude Code 继续用,同时想在 Codex、OpenCode 等工具里用上同一套规则、记忆、技能和 hooks。
+
+## 用法
+
+```bash
+python3 port.py
+```
+
+只预览:列出每个工具会改哪些文件,以及哪些东西搬不过去、为什么。不写任何文件。
+
+```bash
+python3 port.py apply
+```
+
+先备份再写入,然后调用各工具自己的安装命令装插件。重复执行是安全的,Claude Code 里改了配置之后再跑一次就能同步。
+
+```bash
+python3 port.py undo
+```
+
+恢复最近一次 `apply` 之前的文件。之后被你改过的文件不动,只告诉你原件在哪。插件不会被卸载。
+
+常用参数:`--to codex,opencode` 只处理指定工具(默认处理所有已安装的);`--diff` 显示已有文件的完整改动(密钥会遮盖);`--no-plugins` 不装插件。
+
+只依赖 macOS 自带的 Python 3.9。第一次运行会下载 [rulesync](https://github.com/dyoshikawa/rulesync) 53.1.0(开源的配置格式转换工具,80 MB,校验固定的 SHA-256)。目前只支持 Apple 芯片的 Mac。
+
+## 名词
+
+- **记忆(memory)**:Claude Code 自动写在 `~/.claude/projects/<项目>/memory/` 里的笔记。`MEMORY.md` 是索引,每条笔记一个文件。
+- **hook**:在会话开始、工具执行后等时刻自动运行的命令,它的输出可以传给模型。
+- **MCP 服务器**:给模型提供额外工具的外部程序。
+- **技能(skill)**:一个带 `SKILL.md` 的目录,模型在需要时读取。
+
+## 每样东西怎么搬
+
+| 资产 | 做法 |
+|---|---|
+| `~/.claude/CLAUDE.md` | 复制到各工具的用户级指令文件,放在带标记的区块里。区块之外的内容不动 |
+| 记忆 | 不复制。指令文件里放一张「工作目录 → 索引路径」的表,让模型先读索引再按需读笔记。所有工具读写同一份 |
+| 项目里的 `CLAUDE.md`、`CLAUDE.local.md`、过大的 `AGENTS.md` | 同样用表格指路。超过 24 KB 的注明「先看标题再读需要的部分」 |
+| 技能 | 软链接到 `~/.agents/skills`,大多数工具都读这个目录;Hermes、Trae 链接到它们自己的目录 |
+| 斜杠命令(slash command) | 有对应功能的转成命令;没有的转成技能,并禁止模型自己触发 |
+| MCP 服务器、允许规则 | rulesync 转换,再由 `port.py` 合并进已有配置 |
+| hooks | 命令原样保留,外面包一层 `hook.py`,负责翻译输入输出格式。OpenCode 和 Pi 没有命令式 hook,由 `bridge.mjs` 补上 |
+| 插件 | 用各工具自己的安装命令。没有命令行安装方式的,只链接插件里的技能 |
+
+Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,所以不再写一份,否则每个 hook 会触发两次。
+
+搬不过去的:会话历史、模型和界面设置、状态栏、claude.ai 上的连接器。单个项目的允许规则也不搬,因为搬到用户级会让那些命令在所有项目里都免确认。完整清单以 `port.py` 的输出为准;遇到它不认识的配置项会标 `UNKNOWN`,不会悄悄跳过。
+
+## 已知限制
+
+- **Codex** 要求你在 `/hooks` 里手动信任一次 hooks,之前它们不会运行。改了 hook 命令后要重新信任。
+- **Grok Build** 会运行会话开始的 hook,但不把输出给模型。
+- **Hermes** 会运行工具执行后的 hook,但不把输出给模型。
+- **Kimi Code** 只在工具输出短于 1900 字符时,才能把工具执行后的 hook 输出带给模型。它只给 hook 前 2000 个字符,替换更长的输出会丢内容。
+- **Cursor** 的用户规则存在设置界面里,需要手动粘贴 `~/.local/state/harness-port/cursor-user-rules.md`。
+- `CLAUDE.md` 是复制的,改了之后要重新 `apply`。记忆和技能是同一份,不用。
+
+## 测试
+
+```bash
+python3 test_port.py
+```
+
+在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复。
+
+```bash
+HOME=/path/to/isolated/home python3 e2e.py
+```
+
+让已安装的工具连接一个本地假模型,从它们实际发出的请求里检查 `CLAUDE.md`、记忆表、技能和 hook 输出有没有到达模型。不需要登录。它会往各工具的配置里写假的模型地址,所以拒绝在真实的用户目录里运行。Antigravity、Cursor、Trae 接不了假模型,不在其中。
