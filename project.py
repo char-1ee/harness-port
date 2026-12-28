@@ -76,25 +76,26 @@ def skills(cwd):
             for f in sorted(d.glob(".claude/skills/*/SKILL.md"))]
 
 
-def context(cwd):
+def context(cwds):
+    """For every folder of the workspace: the Antigravity app allows several in one project."""
     out = []
-    index = memory(cwd)
-    for f in [*documents(cwd), *([index] if index else [])]:
+    each = lambda find: list(dict.fromkeys(x for cwd in cwds for x in find(cwd)))
+    indexes = each(lambda cwd: filter(None, [memory(cwd)]))
+    for f in [*each(documents), *indexes]:
         text = f.read_text(errors="replace")
         size = len(text.encode())
-        if size > BIG and f != index:
+        if size > BIG and f not in indexes:
             out.append(f"{f} applies here but is {size // 1024} KB: list its headings, then read the parts you need.")
         elif text.strip():
-            if f == index:  # Claude Code also stops at 200 lines
+            if f in indexes:  # Claude Code also stops at 200 lines
                 text = "\n".join(text.splitlines()[:200]).encode()[:BIG].decode(errors="ignore")
                 out.append(f"Memory index {f}. Topic files are in the same folder; open the ones that matter for the task.\n\n{text}")
             else:
                 out.append(f"Contents of {f}:\n\n{text.strip()}")
-    root, _ = repository(cwd)
-    for f in [d / "AGENTS.md" for d in chain(cwd) if root and (d == root or root in d.parents)]:
+    for f in each(lambda cwd: [d / "AGENTS.md" for d in chain(cwd) if (root := repository(cwd)[0]) and (d == root or root in d.parents)]):
         if f.is_file() and f.stat().st_size > BIG:  # loaded natively, but only this much of it
             out.append(f"{f} is {f.stat().st_size // 1024} KB and only its first 24 KB were loaded. List its headings and read the rest you need.")
-    found = skills(cwd)
+    found = each(skills)
     if found:
         out.append("Project skills. When a task matches, or the user types the name, read the file and follow it:\n"
                    + "\n".join(f"- {name}: {when or 'no description'} ({f})" for name, when, f in found))

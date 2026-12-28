@@ -131,6 +131,9 @@ def test_antigravity_project():
             assert unwanted not in text, unwanted
         assert "TEAM MEMORY" in said(fire("SessionStart", team))
         assert fire("SessionStart", home) == {}
+        both = said(fire("SessionStart", team, workspacePaths=[str(team), str(repo)]))
+        for wanted in ("TEAM RULE", "TEAM MEMORY", "ONLY IN MAIN CHECKOUT", "REPO MEMORY"):
+            assert both.count(wanted) == 1, f"{wanted}: every folder of the workspace, once"
         put(home, "code/repo/AGENTS.md", "y" * 30_000)
         assert "only its first 24 KB" in said(fire("SessionStart", repo))
 
@@ -144,6 +147,7 @@ def test_antigravity_project():
         assert fire("PostToolUse", tree, toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}) == {}
         assert fire("PreInvocation", tree) == {}
         assert said(fire("PreInvocation", team)) == "TEAM REMINDER" and fire("PreInvocation", team, invocationNum=3) == {}
+        assert said(fire("PreInvocation", repo, workspacePaths=[str(repo), str(team)])) == "TEAM REMINDER"
         assert fire("Stop", tree) == {"decision": "stop"}
 
 

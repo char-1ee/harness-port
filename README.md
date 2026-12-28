@@ -52,7 +52,7 @@ python3 port.py undo
 
 Antigravity 往上找规则时到 git 仓库根目录就停,也不认识 `CLAUDE.local.md`、Claude 的记忆、`.claude/skills` 和项目自己的 hooks。所以 `apply` 会在它的全局 hooks 里登记 `hook.py … --project`,由 `project.py` 在运行时读取当前目录:
 
-- 会话开始时:把当前目录和各级上级目录的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/rules`、记忆索引、项目技能清单放进上下文。git worktree 用主仓库的记忆。
+- 会话开始时:把项目里每个目录(桌面应用的一个项目可以有多个)和它们各级上级目录的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/rules`、记忆索引、项目技能清单放进上下文。git worktree 用主仓库的记忆。
 - 每次你发消息、每次工具执行后、每轮结束时:运行项目 `.claude/settings.json` 和 `settings.local.json` 里对应的 hooks。只在你已经在 Claude Code 里信任过的目录运行。
 
 不往任何项目仓库里写文件。新仓库、新 worktree 和改过的文件不用重新 `apply`。
@@ -67,6 +67,7 @@ Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,�
 - **Grok Build** 会运行会话开始的 hook,但不把输出给模型。
 - **Hermes** 会运行工具执行后的 hook,但不把输出给模型。
 - **Kimi Code** 只在工具输出短于 1900 字符时,才能把工具执行后的 hook 输出带给模型。它只给 hook 前 2000 个字符,替换更长的输出会丢内容。
+- **Antigravity** 桌面应用和命令行分开存免确认规则,`apply` 只写命令行那份。应用里要在 Settings > Permissions 手动添加。
 - **Antigravity** 不运行项目里的 `PreToolUse` hook(工具执行前的检查)。工具执行后的 hook 输出要到下一次调用模型时才送到,因为它的接口只允许整个替换工具结果。
 - **Cursor** 的用户规则存在设置界面里,需要手动粘贴 `~/.local/state/harness-port/cursor-user-rules.md`。
 - `~/.claude/CLAUDE.md` 是复制的,改了之后要重新 `apply`。记忆和技能是同一份,不用。

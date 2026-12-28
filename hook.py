@@ -116,11 +116,16 @@ def project_event(event, p):
             return inject(texts[0])
         event = "UserPromptSubmit"
     sent = to_claude(event, p)
+    folders = list(dict.fromkeys([sent["cwd"], *(p.get("workspacePaths") or [])]))
     if event == "SessionStart":
-        texts.append(project.context(sent["cwd"]))
-    for h in project.hooks(sent["cwd"], event, sent["tool_name"] if event == "PostToolUse" else None):
+        texts.append(project.context(folders))
+    todo = {}  # the same command in two folders runs once
+    for cwd in folders:
+        for h in project.hooks(cwd, event, sent["tool_name"] if event == "PostToolUse" else None):
+            todo.setdefault(h["command"], (cwd, h))
+    for cwd, h in todo.values():
         try:
-            r = run(h["command"], sent, h.get("timeout", 60))
+            r = run(h["command"], dict(sent, cwd=cwd), h.get("timeout", 60))
         except subprocess.TimeoutExpired:
             continue
         _, context, denied, reason = read_answer(event, r.returncode, r.stdout, r.stderr)
