@@ -48,6 +48,15 @@ python3 port.py undo
 | hooks | 命令原样保留,外面包一层 `hook.py`,负责翻译输入输出格式。OpenCode 和 Pi 没有命令式 hook,由 `bridge.mjs` 补上 |
 | 插件 | 用各工具自己的安装命令。没有命令行安装方式的,只链接插件里的技能 |
 
+### Antigravity 的项目配置
+
+Antigravity 往上找规则时到 git 仓库根目录就停,也不认识 `CLAUDE.local.md`、Claude 的记忆、`.claude/skills` 和项目自己的 hooks。所以 `apply` 会在它的全局 hooks 里登记 `hook.py … --project`,由 `project.py` 在运行时读取当前目录:
+
+- 会话开始时:把当前目录和各级上级目录的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/rules`、记忆索引、项目技能清单放进上下文。git worktree 用主仓库的记忆。
+- 每次你发消息、每次工具执行后、每轮结束时:运行项目 `.claude/settings.json` 和 `settings.local.json` 里对应的 hooks。只在你已经在 Claude Code 里信任过的目录运行。
+
+不往任何项目仓库里写文件。新仓库、新 worktree 和改过的文件不用重新 `apply`。
+
 Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,所以不再写一份,否则每个 hook 会触发两次。
 
 搬不过去的:会话历史、模型和界面设置、状态栏、claude.ai 上的连接器。单个项目的允许规则也不搬,因为搬到用户级会让那些命令在所有项目里都免确认。完整清单以 `port.py` 的输出为准;遇到它不认识的配置项会标 `UNKNOWN`,不会悄悄跳过。
@@ -58,8 +67,9 @@ Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,�
 - **Grok Build** 会运行会话开始的 hook,但不把输出给模型。
 - **Hermes** 会运行工具执行后的 hook,但不把输出给模型。
 - **Kimi Code** 只在工具输出短于 1900 字符时,才能把工具执行后的 hook 输出带给模型。它只给 hook 前 2000 个字符,替换更长的输出会丢内容。
+- **Antigravity** 不运行项目里的 `PreToolUse` hook(工具执行前的检查)。工具执行后的 hook 输出要到下一次调用模型时才送到,因为它的接口只允许整个替换工具结果。
 - **Cursor** 的用户规则存在设置界面里,需要手动粘贴 `~/.local/state/harness-port/cursor-user-rules.md`。
-- `CLAUDE.md` 是复制的,改了之后要重新 `apply`。记忆和技能是同一份,不用。
+- `~/.claude/CLAUDE.md` 是复制的,改了之后要重新 `apply`。记忆和技能是同一份,不用。
 
 ## 测试
 
@@ -67,7 +77,7 @@ Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,�
 python3 test_port.py
 ```
 
-在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复。
+在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复,以及 Antigravity 在普通目录、子目录和 worktree 里各加载哪些项目配置。
 
 ```bash
 HOME=/path/to/isolated/home python3 e2e.py

@@ -2,6 +2,7 @@
 """Run a Claude Code hook command inside another agent.
 
     hook.py <target> <Claude event> <command>
+    hook.py antigravity <its event> --project     see project.py
 
 Reads the target's event from stdin, gives the command the JSON Claude Code would
 have sent, and turns its answer back into what the target understands.
@@ -10,6 +11,11 @@ import json
 import os
 import subprocess
 import sys
+
+import project
+
+ANTIGRAVITY = {"run_command": "Bash", "read_file": "Read", "write_file": "Write", "edit_file": "Edit"}
+ARGS = {"Path": "file_path", "Content": "content", "Target": "old_string", "Replacement": "new_string"}
 
 
 def to_claude(event, p):
@@ -32,12 +38,23 @@ def to_claude(event, p):
     if command:
         out["tool_name"], out["tool_input"] = "Bash", dict(args, command=command)
     else:
-        out["tool_name"] = p.get("tool_name") or p.get("toolName") or call.get("name") or ""
+        name = p.get("tool_name") or p.get("toolName") or call.get("name") or ""
+        out["tool_name"] = ANTIGRAVITY.get(name, name)
+        out["tool_input"] = {ARGS.get(k, k): v for k, v in args.items()} if call else args
+    if event == "UserPromptSubmit" and "prompt" not in out:
+        out["prompt"] = p.get("lastUserInput") or ""
+    if "continuationActive" in p:  # hooks check this to avoid an endless loop
+        out["stop_hook_active"] = p["continuationActive"]
     return out
 
 
-def from_claude(target, event, p, code, stdout, stderr):
-    """(exit code, stdout, stderr) for the target."""
+def run(command, sent, timeout=None):
+    return subprocess.run(command, shell=True, input=json.dumps(sent, ensure_ascii=False), capture_output=True, text=True,
+                          cwd=sent["cwd"] if os.path.isdir(sent["cwd"]) else None, timeout=timeout)
+
+
+def read_answer(event, code, stdout, stderr):
+    """(Claude's JSON, context for the model, blocked?, reason)"""
     try:
         answer = json.loads(stdout) if stdout.strip() else {}
         assert isinstance(answer, dict)
@@ -48,7 +65,12 @@ def from_claude(target, event, p, code, stdout, stderr):
     context = special.get("additionalContext") or ""
     denied = code == 2 or answer.get("decision") == "block" or special.get("permissionDecision") == "deny"
     reason = answer.get("reason") or special.get("permissionDecisionReason") or stderr.strip() or "blocked by hook"
+    return answer, context, denied, reason
 
+
+def from_claude(target, event, p, code, stdout, stderr):
+    """(exit code, stdout, stderr) for the target."""
+    answer, context, denied, reason = read_answer(event, code, stdout, stderr)
     if target == "antigravity":
         reply = {}
         if event == "Stop":
@@ -56,10 +78,9 @@ def from_claude(target, event, p, code, stdout, stderr):
         elif event == "PreToolUse" and denied:
             reply = {"decision": "deny", "reason": reason}
         elif event == "PostToolUse" and (context or denied):
-            # There is no context field here, so append to what the model sees of the result.
-            reply = {"overwriteResult": f"{p.get('result') or p.get('error') or ''}\n\n{context or reason}"}
+            project.defer(p.get("conversationId"), context or reason)
         elif context:
-            reply = {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
+            reply = inject(context)
         return 0, json.dumps(reply, ensure_ascii=False), stderr
     if target == "hermes":
         reply = {"decision": "block", "reason": reason} if denied else {"context": context} if context else {}
@@ -82,17 +103,53 @@ def from_claude(target, event, p, code, stdout, stderr):
     return code, json.dumps(answer, ensure_ascii=False) if answer else "", stderr
 
 
+def inject(text):
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
+
+
+def project_event(event, p):
+    """Antigravity's answer for one of its events, from the Claude setup of the current folder."""
+    texts = []
+    if event == "PreInvocation":  # before every model call
+        texts.append(project.deferred(p.get("conversationId")))
+        if p.get("invocationNum"):
+            return inject(texts[0])
+        event = "UserPromptSubmit"
+    sent = to_claude(event, p)
+    if event == "SessionStart":
+        texts.append(project.context(sent["cwd"]))
+    for h in project.hooks(sent["cwd"], event, sent["tool_name"] if event == "PostToolUse" else None):
+        try:
+            r = run(h["command"], sent, h.get("timeout", 60))
+        except subprocess.TimeoutExpired:
+            continue
+        _, context, denied, reason = read_answer(event, r.returncode, r.stdout, r.stderr)
+        if denied and event == "Stop":
+            return {"decision": "continue", "reason": reason}
+        if denied and event == "UserPromptSubmit":
+            return {"injectSteps": [{"errorMessage": {"userMessage": reason}}], "terminationBehavior": "terminate"}
+        texts.append(context or (reason if denied else ""))
+    text = "\n\n".join(t for t in texts if t)
+    if event == "PostToolUse":
+        if text:
+            project.defer(p.get("conversationId"), text)
+        return {}
+    return {"decision": "stop"} if event == "Stop" else inject(text)
+
+
 def main():
     target, event, command = sys.argv[1:4]
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         payload = {}
+    if command == "--project":
+        print(json.dumps(project_event(event, payload), ensure_ascii=False))
+        return 0
     if target == "hermes" and event == "SessionStart" and not (payload.get("extra") or {}).get("is_first_turn"):
         return 0  # runs on every model call there; Claude's event is once per session
     sent = to_claude(event, payload)
-    r = subprocess.run(command, shell=True, input=json.dumps(sent, ensure_ascii=False), capture_output=True, text=True,
-                       cwd=sent["cwd"] if os.path.isdir(sent["cwd"]) else None)
+    r = run(command, sent)
     code, out, err = from_claude(target, event, payload, r.returncode, r.stdout, r.stderr)
     sys.stdout.write(out)
     sys.stderr.write(err)

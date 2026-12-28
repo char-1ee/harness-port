@@ -78,9 +78,11 @@ def hook(target, event, command, payload):
 
 
 def test_hooks():
-    ask = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}, "workspacePaths": ["/"], "result": "pushed"}
+    ask = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}, "workspacePaths": ["/"]}
     see = "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({\"hookSpecificOutput\":{\"additionalContext\":d[\"tool_name\"]+d[\"tool_input\"][\"command\"]+d[\"cwd\"]}}))'"
-    assert hook("antigravity", "PostToolUse", see, ask) == (0, {"overwriteResult": "pushed\n\nBashgit push/"})
+    once = "/usr/bin/python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)[\"stop_hook_active\"] else 2)'"
+    assert hook("antigravity", "Stop", once, {"continuationActive": False})[1]["decision"] == "continue"
+    assert hook("antigravity", "Stop", once, {"continuationActive": True})[1]["decision"] == "stop"
     assert hook("antigravity", "PreToolUse", "echo no >&2; exit 2", ask) == (0, {"decision": "deny", "reason": "no"})
     assert hook("antigravity", "SessionStart", "echo hey", {})[1]["injectSteps"][0]["systemMessage"]["systemMessage"] == "hey"
     assert hook("hermes", "PreToolUse", "echo no >&2; exit 2", {"tool_input": {"command": "x"}}) == (0, {"decision": "block", "reason": "no"})
@@ -90,6 +92,59 @@ def test_hooks():
     assert hook("kimi", "PostToolUse", see, {"tool_input": {"command": "ls"}, "tool_output": "a" * 2000, "cwd": "/"}) == (0, {}), "would cut the result short"
     assert hook("copilot", "SessionStart", "echo hey", {})[1]["additionalContext"] == "hey"
     assert hook("codex", "PreToolUse", "exit 2", {"tool_input": {"command": "x"}})[0] == 2
+
+
+def test_antigravity_project():
+    """Same files, memory and hooks as Claude Code would pick up in that folder."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        key = lambda d: re.sub(r"[^A-Za-z0-9]", "-", str(d))
+        say = lambda text: {"type": "command", "command": f"echo '{json.dumps({'hookSpecificOutput': {'additionalContext': text}})}'"}
+        team, repo, tree = home / "code/team", home / "code/repo", home / "code/team/_wt/repo-fix"
+        put(home, "code/team/CLAUDE.local.md", "TEAM RULE")
+        put(home, "code/team/.claude/settings.local.json", {"hooks": {"UserPromptSubmit": [{"hooks": [say("TEAM REMINDER")]}]}})
+        put(home, "code/repo/.git/HEAD", "x")
+        put(home, "code/repo/CLAUDE.local.md", "ONLY IN MAIN CHECKOUT")
+        put(home, "code/team/_wt/repo-fix/.git", f"gitdir: {repo}/.git/worktrees/repo-fix\n")
+        put(home, "code/team/_wt/repo-fix/CLAUDE.md", "@AGENTS.md\n@extra.md\n")
+        put(home, "code/team/_wt/repo-fix/AGENTS.md", "NATIVE")
+        put(home, "code/team/_wt/repo-fix/extra.md", "IMPORTED")
+        put(home, "code/team/_wt/repo-fix/app/CLAUDE.local.md", "HUGE" * 10_000)
+        put(home, "code/team/_wt/repo-fix/.claude/skills/launch/SKILL.md", "---\nname: launch\ndescription: start it\n---\n")
+        put(home, "code/team/_wt/repo-fix/.claude/settings.json", {"hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": [
+            {"type": "command", "command": "/usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)[\"tool_input\"][\"file_path\"])' > \"$HOME/edited\""}, say("FORMATTED")]}]}})
+        put(home, f".claude/projects/{key(repo)}/memory/MEMORY.md", "REPO MEMORY")
+        put(home, f".claude/projects/{key(team)}/memory/MEMORY.md", "TEAM MEMORY")
+
+        def fire(event, cwd, **payload):
+            payload = {"conversationId": "c/1", "cwd": str(cwd), "workspacePaths": [str(cwd)], **payload}
+            r = subprocess.run([sys.executable, str(REPO / "hook.py"), "antigravity", event, "--project"], input=json.dumps(payload),
+                               env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            return json.loads(r.stdout)
+        said = lambda reply: "".join(x["systemMessage"]["systemMessage"] for x in reply.get("injectSteps", []))
+
+        text = said(fire("SessionStart", tree / "app"))
+        for wanted in ("TEAM RULE", "IMPORTED", "REPO MEMORY", "launch: start it", "39 KB: list its headings"):
+            assert wanted in text, wanted
+        for unwanted in ("NATIVE", "TEAM MEMORY", "HUGE", "ONLY IN MAIN CHECKOUT"):
+            assert unwanted not in text, unwanted
+        assert "TEAM MEMORY" in said(fire("SessionStart", team))
+        assert fire("SessionStart", home) == {}
+        put(home, "code/repo/AGENTS.md", "y" * 30_000)
+        assert "only its first 24 KB" in said(fire("SessionStart", repo))
+
+        edit = {"toolCall": {"name": "edit_file", "args": {"Path": "/x.go", "Target": "a", "Replacement": "b"}}}
+        assert fire("PostToolUse", tree, **edit) == {} and not (home / "edited").exists(), "ran a hook of a folder that is not trusted"
+        put(home, ".claude.json", {"projects": {str(team): {"hasTrustDialogAccepted": True}}})
+        assert fire("PostToolUse", tree, **edit) == {}, "must not touch the tool's output"
+        assert (home / "edited").read_text().strip() == "/x.go"
+        assert said(fire("PreInvocation", tree, invocationNum=1)) == "FORMATTED"
+        assert fire("PreInvocation", tree, invocationNum=2) == {}, "delivered twice"
+        assert fire("PostToolUse", tree, toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}) == {}
+        assert fire("PreInvocation", tree) == {}
+        assert said(fire("PreInvocation", team)) == "TEAM REMINDER" and fire("PreInvocation", team, invocationNum=3) == {}
+        assert fire("Stop", tree) == {"decision": "stop"}
 
 
 def test_apply_and_undo():
@@ -128,5 +183,6 @@ def test_apply_and_undo():
 
 if __name__ == "__main__":
     test_hooks()
+    test_antigravity_project()
     test_apply_and_undo()
     print("ok")

@@ -148,7 +148,7 @@ def scan():
             continue
         dirs |= {p} | {q for q in p.parents if HOME in q.parents}
         dirs |= {c for c in p.iterdir() if c.is_dir() and not c.is_symlink()}
-    docs, skills_in_project, allow_in_project = [], [], []
+    docs, skills_in_project, allow_in_project, hooks_in_project = [], [], [], []
     for d in sorted(dirs):
         for rel in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"):
             f = d / rel
@@ -163,6 +163,8 @@ def scan():
         for f in (d / ".claude/settings.json", d / ".claude/settings.local.json"):
             if load(f).get("permissions", {}).get("allow"):
                 allow_in_project.append(f)
+            if load(f).get("hooks"):
+                hooks_in_project.append({"file": f, "events": set(load(f)["hooks"])})
 
     mcp, mcp_note = dict(claude_json.get("mcpServers") or {}), {}
     for p, v in claude_json.get("projects", {}).items():
@@ -203,7 +205,7 @@ def scan():
 
     return {
         "text": (CLAUDE / "CLAUDE.md").read_text() if (CLAUDE / "CLAUDE.md").exists() else "",
-        "memory": memory, "docs": docs, "project_skills": skills_in_project, "project_allow": allow_in_project,
+        "memory": memory, "docs": docs, "project_skills": skills_in_project, "project_allow": allow_in_project, "project_hooks": hooks_in_project,
         "skills": sorted(d for d in CLAUDE.glob("skills/*") if (d / "SKILL.md").exists()),
         "shared": {d.name for d in HOME.glob(".agents/skills/*")},
         "commands": sorted(CLAUDE.glob("commands/**/*.md")), "hooks": hooks, "perms": perms, "bad_perms": bad,
@@ -231,7 +233,8 @@ def instructions(inv, tool):
             "Claude Code loads the files below automatically. You do not, so read them yourself when they apply."]
     if inv["memory"]:
         out += ["", "## Memory", "",
-                "If the working directory is one of these or inside one, read the index before starting work, then open only the "
+                "If the working directory is one of these or inside one, read the index before starting work unless it is already in "
+                "your context, then open only the "
                 "topic files it links to that matter for the task. Notes were true when written: check that a file, flag or "
                 "function still exists before relying on it. When asked to remember something, add a topic file in the same folder "
                 "in the same format and one line in the index. Claude Code reads the same files.", "",
@@ -240,7 +243,8 @@ def instructions(inv, tool):
     if inv["docs"]:
         out += ["", "## Project instructions", "",
                 "Before working in a directory, read every file listed for it and for its parents unless it is already in your "
-                "context. In any directory not listed, check it and its parents for CLAUDE.md and CLAUDE.local.md.", "",
+                "context. In any other directory, subfolders of a listed one included, check it and its parents for AGENTS.md, "
+                "CLAUDE.md and CLAUDE.local.md.", "",
                 "| Directory | File | Note |", "|---|---|---|"]
         for d in inv["docs"]:
             note = f"{d['size'] // 1024} KB: list the headings first, then read the parts you need" if d["size"] > BIG else ""
@@ -387,6 +391,12 @@ def build(tool, inv, stage):
             rules += [r for r in reads if r not in rules]
             return dumps(d)
         edit(".gemini/antigravity-cli/settings.json", allow)
+        # The rest is read live from the folder a session starts in, see project.py. No PreToolUse:
+        # its docs disagree on whether an empty answer there also skips the permission prompt.
+        call = lambda ev: {"type": "command", "command": f"/usr/bin/python3 {shlex.quote(str(REPO / 'hook.py'))} antigravity {ev} --project", "timeout": 60}
+        edit(".gemini/config/hooks.json", lambda s: dumps({**json.loads(s or "{}"), "harness-port": {
+            **{ev: [call(ev)] for ev in ("SessionStart", "PreInvocation", "Stop")},
+            "PostToolUse": [{"matcher": "*", "hooks": [call("PostToolUse")]}]}}))
     for rel in t.keep:
         if rel not in old and not (stage / rel).exists():
             continue
@@ -604,6 +614,13 @@ def report(inv, tools):
     if inv["project_allow"]:
         note(f"Allow rules of {len(inv['project_allow'])} single projects",
              "not copied. Moving them to user level would allow those commands everywhere: " + ", ".join(tilde(f) for f in inv["project_allow"]))
+    live = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
+    for h in inv["project_hooks"]:
+        if "antigravity" in tools:
+            lost = h["events"] - live
+            note(f"Hooks in {tilde(h['file'])}", "Antigravity runs them from that file" + (f", except {', '.join(sorted(lost))}" if lost else ""))
+        if set(tools) - {"antigravity"}:
+            note(f"Hooks in {tilde(h['file'])}", "not copied to the other tools: they belong to one project")
     for p in inv["plugins"]:
         if not p["skills"]:
             note(f"Plugin {p['name']}", "contains no skills, only Claude Code internals (hooks, language server)")
