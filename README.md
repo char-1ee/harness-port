@@ -2,9 +2,16 @@
 
 把这台电脑上的 Claude Code 配置一条命令接到其他编程智能体(coding agent)上,给自己用。支持 macOS、Linux、WSL2 和 Windows。
 
-适合的情况:Claude Code 继续用,同时想在 Codex、OpenCode 等工具里用上同一套规则、记忆、技能和 hooks。
+适合的情况:Claude Code 继续用,同时想在 Codex、OpenCode 等工具里用上同一套规则、记忆、技能和 hooks;或者想在别的工具里接着聊以前的 Claude 对话。
 
-## 用法
+| 脚本 | 用途 |
+|---|---|
+| `port.py` | 把规则、记忆、技能、MCP、hooks 接到其他工具 |
+| `chats.py` | 查找以前的 Claude 对话,导出成 Markdown,或复制给 Gemini、ChatGPT |
+| `to_antigravity.py` | 把对话放进 Antigravity,变成可以直接续聊的本地对话 |
+| `to_codex.py` | 把对话放进 Codex,变成可以直接续聊的会话 |
+
+## 迁移配置
 
 ```bash
 python3 port.py
@@ -54,6 +61,68 @@ python3 port.py undo
 
 技能是复制的,因为 Windows 创建软链接需要管理员权限。hook 命令和 Claude Code 一样用 Git Bash 运行,没有安装时用 PowerShell。
 
+## 接着聊以前的对话
+
+对话来自两处:Claude 官方导出的 zip(放在 `~/.claude-vault/chat-exports/`,不用解压),以及本机的 Claude Code 会话。放在别处时用 `--from 路径` 指定。这些脚本只读取来源,不会改动它。
+
+先找到对话,记下最前面的 ID:
+
+```bash
+python3 chats.py find 关键词1 关键词2
+```
+
+### 在 Antigravity 里续聊
+
+先完全退出 Antigravity(包括时钟旁边的图标),然后:
+
+```bash
+python3 to_antigravity.py ID
+```
+
+重新打开 Antigravity,对话就在侧边栏里。Claude Code 在 WSL2、Antigravity 在 Windows 时加 `--windows`。`--all` 放入全部 Chat 对话,`--dry-run` 只预览,`undo` 取出来(你续聊过的会保留)。重复运行不会产生重复。
+
+2027-01-01 在 Windows 版 Antigravity 2.43.1 上用真实账号实测过:每一轮都在,模型能答出只在历史工具结果里出现过的内容。它写的是 Antigravity 未公开的存储格式,遇到不认识的版本会停下,不写任何东西。
+
+### 在 Codex 里续聊
+
+```bash
+python3 to_codex.py ID
+```
+
+然后重启 Codex。`--windows`、`--all`、`--dry-run`、`undo` 的含义同上;`--full` 把思考和工具结果也带上。写入由 Codex 自己的导入功能完成。在隔离目录里用真实的 Codex 程序和假模型测过,还没有在桌面应用的窗口里确认。
+
+### 给 Gemini、ChatGPT 或其他工具
+
+```bash
+python3 chats.py show ID --copy
+```
+
+复制到剪贴板,粘贴到对话框里即可。对话很长时改成文件上传(Gemini 网页版实测可以直接上传 `.md`):
+
+```bash
+python3 chats.py show ID --full -o 对话.md
+```
+
+导出全部 Chat 对话,每个一份,包含思考、工具调用、所有分支和当时生成的文件:
+
+```bash
+python3 chats.py export ~/claude-chats
+```
+
+导出的是**明文**,没有遮盖密钥或隐私,所以它拒绝写进 git 仓库。
+
+### 会丢什么
+
+| | Antigravity | Codex |
+|---|---|---|
+| 图片、上传的文件本身 | 只剩文件名 | 只剩文件名 |
+| 编辑过的消息产生的其他分支 | 不带 | 不带 |
+| 思考 | 能看到,但不发给模型 | `--full` 才带 |
+| 工具结果 | 带 | `--full` 才带 |
+| 很长的对话 | 模型只收到最新的约 1.4 MB 文字 | 每约 600 KB 拆成一段,各段分别续聊 |
+
+官方导出里本来就没有的:上传的文件和图片、脚本生成的文件(如 PDF);较新的对话只有思考摘要,没有原文。
+
 ## 名词
 
 - **记忆(memory)**:Claude Code 自动写在 `~/.claude/projects/<项目>/memory/` 里的笔记。`MEMORY.md` 是索引,每条笔记一个文件。
@@ -85,7 +154,7 @@ Antigravity 往上找规则时到 git 仓库根目录就停,也不认识 `CLAUDE
 
 Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,所以不再写一份,否则每个 hook 会触发两次。
 
-搬不过去的:会话历史、模型和界面设置、状态栏、claude.ai 上的连接器。单个项目的允许规则也不搬,因为搬到用户级会让那些命令在所有项目里都免确认。完整清单以 `port.py` 的输出为准;遇到它不认识的配置项会标 `UNKNOWN`,不会悄悄跳过。
+`port.py` 搬不过去的:模型和界面设置、状态栏、claude.ai 上的连接器。单个项目的允许规则也不搬,因为搬到用户级会让那些命令在所有项目里都免确认。完整清单以 `port.py` 的输出为准;遇到它不认识的配置项会标 `UNKNOWN`,不会悄悄跳过。
 
 ## 已知限制
 
@@ -101,10 +170,10 @@ Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,�
 ## 测试
 
 ```bash
-python3 test_port.py
+python3 test_port.py && python3 test_chats.py && python3 test_to_antigravity.py && python3 test_to_codex.py
 ```
 
-在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复,以及 Antigravity 在普通目录、子目录和 worktree 里各加载哪些项目配置。在 Linux 上还会检查 WSL2 → Windows。每次推送都会在 macOS、Linux 和 Windows 上各跑一遍。
+`test_port.py` 在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复,以及 Antigravity 在普通目录、子目录和 worktree 里各加载哪些项目配置。在 Linux 上还会检查 WSL2 → Windows。每次推送都会在 macOS、Linux 和 Windows 上各跑一遍。
 
 实测过的范围:Codex 0.167 的 Windows 版连本地假模型,确认指令文件、记忆副本、技能、hook 输出和 MCP 服务器都能用。其余工具在 Linux 和 Windows 上只检查了生成的文件,没有逐个启动。
 
