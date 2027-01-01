@@ -251,6 +251,22 @@ def test_same_names_end():
         assert len(saved) == 52 and saved["same-50.html"] == "<p>49</p>" and saved["branch-2-2"] == "new" and saved["a.md"] == "old", sorted(saved)
 
 
+def test_several_exports():
+    """Exports side by side, in any layout: each chat once, in its newest version, and those deleted since still from the old one."""
+    grown = [msg(f"m{n}", f"m{n - 1}" if n > 1 else chats.ROOT, "assistant" if n % 2 == 0 else "human", f"turn {n}") for n in range(1, 7)]
+    later = "2026-03-09T12:00:00.000000Z"
+    old = [conv("aaaa0001", "Grown", *grown[:2]), conv("aaaa0002", "Deleted", *grown[:3]), conv("aaaa0003", "Emptied", *grown[:4])]
+    new = [conv("aaaa0001", "Grown", *grown, updated=later), conv("aaaa0003", "Emptied", updated=later), conv("aaaa0004", "New", *grown[:1], updated=later)]
+    for first, second in (("2026-03-02/data.zip", "2026-03-09/data.zip"), ("b/data.zip", "a/data.zip"), ("data.zip", "data (1).zip")):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, items in ((first, old), (second, new)):
+                (Path(tmp) / name).parent.mkdir(exist_ok=True)
+                with zipfile.ZipFile(Path(tmp) / name, "w") as z:
+                    z.writestr("conversations.json", json.dumps(items))
+            found = [(c["title"], len(chats.turns(c))) for c in chats.conversations([tmp])]
+            assert sorted(found) == [("Deleted", 3), ("Emptied", 4), ("Grown", 6), ("New", 1)], found
+
+
 def test_damage():
     """Damaged input is skipped and counted, the rest still comes through."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -274,5 +290,6 @@ if __name__ == "__main__":
     test_find_and_limits()
     test_export()
     test_same_names_end()
+    test_several_exports()
     test_damage()
     print("ok")

@@ -80,7 +80,8 @@ def conversations(paths=None, source=None, ids=()):
     found, sessions = {}, collections.defaultdict(dict)
 
     def keep(c):  # the same conversation can be in several exports, and on both sides of WSL
-        rank = lambda c: (c["updated"], sum(len(m["blocks"]) for m in c["_messages"]))
+        size = lambda c: sum(len(m["blocks"]) for m in c["_messages"])
+        rank = lambda c: (size(c) > 0, c["updated"], size(c))  # the newest version, unless it lost its content
         if c and (c["id"] not in found or rank(c) > rank(found[c["id"]])):
             found[c["id"]] = c
 
