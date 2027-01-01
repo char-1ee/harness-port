@@ -5,8 +5,10 @@
     port.py apply       back up, write, install plugins
     port.py undo        put back the files the last apply changed
     port.py --windows   inside WSL: for the apps installed on Windows, not in WSL
-    port.py --only memory   nothing but the memory; no MCP servers, hooks, skills, settings
+    port.py --only memory,docs,mcp --skip NAME,NAME   just these kinds, without these servers, commands, skills or plugins
 
+Kinds: memory, docs (CLAUDE.md files and project skills, as pointers), mcp, commands, skills,
+plugins, hooks, permissions. apply remembers the choice for the next run; --only all forgets it.
 If ~/.agents/memory exists, its folders are used instead of Claude's own memory.
 
 Runs on macOS, Linux, WSL2 and Windows.
@@ -17,6 +19,7 @@ the format conversion) never touches real config.
 import argparse
 import base64
 import concurrent.futures
+import datetime
 import difflib
 import hashlib
 import json
@@ -28,7 +31,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.request
 from pathlib import Path
 
@@ -49,6 +51,7 @@ RULESYNC_SHA = {
 }
 MARK = ".harness-port"  # in every folder that was copied because it could not be linked
 MIRROR = ".harness-port/memory"
+KINDS = ("memory", "docs", "mcp", "commands", "skills", "plugins", "hooks", "permissions")
 BEGIN, END = "<!-- harness-port:begin (generated, edits here are lost) -->", "<!-- harness-port:end -->"
 SECRET = re.compile(r"((?:key|token|secret|password|auth)\w*[\"']?\s*[:=]\s*).+", re.I)
 BIG = 24_000  # bytes; the smallest per-file limit among the targets (Antigravity)
@@ -227,6 +230,8 @@ def scan():
         dirs |= {c for c in p.iterdir() if c.is_dir() and not c.is_symlink()}
     docs, skills_in_project, allow_in_project, hooks_in_project = [], [], [], []
     for d in sorted(dirs):
+        if (d / ".git").is_file() and "/worktrees/" in read(d / ".git"):
+            continue  # a worktree repeats its main checkout; instructions() says to look for these files anywhere
         for rel in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"):
             f = d / rel
             if f.is_file() and not is_same_as_agents(f):
@@ -464,16 +469,10 @@ def build(tool, inv, stage):
     """Fill `stage` with the finished files for one target; return the links it needs."""
     t = TARGETS[tool]
     stage.mkdir(mode=0o700)
-    if inv["only"]:
-        if t.doc:
-            (stage / t.doc).parent.mkdir(parents=True, exist_ok=True)
-            save(stage / t.doc, with_block(read(DEST / t.doc) if (DEST / t.doc).exists() else "", instructions(inv, tool)))
-        for m in inv["memory"] if DISTRO else []:
-            copy_in(stage, f"{MIRROR}/{m['key']}", m["dir"])
-        return {}
     # rulesync never sees existing files: it overwrites other MCP servers and drops comments.
     old = {rel: read(DEST / rel) for rel in t.keep if (DEST / rel).exists()}
-    features = t.features.split()
+    kinds = inv["kinds"]
+    features = [f for f in t.features.split() if f in kinds]
     if tool == "codex" and "permissions" in features:
         # rulesync's Codex permission profile also changes who approves commands
         # (approvals_reviewer = "auto_review"). Take only the allow rules from it.
@@ -500,15 +499,17 @@ def build(tool, inv, stage):
             rules = d.setdefault("permissions", {}).setdefault("allow", [])
             rules += [r for r in reads if r not in rules]
             return dumps(d)
-        edit(".gemini/antigravity-cli/settings.json", allow)
+        if "permissions" in kinds:
+            edit(".gemini/antigravity-cli/settings.json", allow)
         # The rest is read live from the folder a session starts in, see project.py. No PreToolUse:
         # its docs disagree on whether an empty answer there also skips the permission prompt.
         call = lambda ev: {"type": "command", "command": hook_command("antigravity", ev, "--project"), "timeout": 60}
-        edit(".gemini/config/hooks.json", lambda s: dumps({**json.loads(s or "{}"), "harness-port": {
-            **{ev: [call(ev)] for ev in ("SessionStart", "PreInvocation", "Stop")},
-            "PostToolUse": [{"matcher": "*", "hooks": [call("PostToolUse")]}]}}))
+        if "hooks" in kinds:
+            edit(".gemini/config/hooks.json", lambda s: dumps({**json.loads(s or "{}"), "harness-port": {
+                **{ev: [call(ev)] for ev in ("SessionStart", "PreInvocation", "Stop")},
+                "PostToolUse": [{"matcher": "*", "hooks": [call("PostToolUse")]}]}}))
     for rel in t.keep:
-        if rel not in old and not (stage / rel).exists():
+        if not (stage / rel).exists() and (rel not in old or kinds != set(KINDS)):
             continue
         if rel.endswith((".toml", ".yaml", ".yml")):
             edit(rel, lambda s: with_config(old.get(rel, ""), s, rel))
@@ -517,12 +518,12 @@ def build(tool, inv, stage):
                 edit(rel, lambda s: dumps(merge(json.loads(old.get(rel) or "{}"), json.loads(s or "{}"))))
             except ValueError:
                 raise RuntimeError(f"~/{rel} is not plain JSON (comments?); merge by hand, or remove it and run again")
-    if tool == "codex":
+    if tool == "codex" and "docs" in kinds:
         def limits(s):
             add = {"project_doc_max_bytes": "131072", "project_doc_fallback_filenames": '["CLAUDE.md"]'}
             return "".join(f"{k} = {v}\n" for k, v in add.items() if not re.search(rf"^{k}\s*=", s, re.M)) + s
         edit(".codex/config.toml", limits)
-    if tool in ("opencode", "pi"):
+    if tool in ("opencode", "pi") and "hooks" in kinds:
         rel = {"opencode": ".config/opencode/plugins/harness-port.js", "pi": ".pi/agent/extensions/harness-port.ts"}[tool]
         hooks = {k: v for k, v in hook_groups(inv, tool).items() if k in EVENTS[tool].split()}
         bridge = REPO / "bridge.mjs"
@@ -535,10 +536,10 @@ def build(tool, inv, stage):
         current = read(DEST / DSH_PATCH) if (DEST / DSH_PATCH).exists() else ""
         edit(DSH_PATCH, lambda _: with_config(current, f"- insert:\n    - id: harness-port-hooks\n      name: '{DSH_HOOKS}'\n"
                                               f"      config:\n        configPath: {shown(DEST / '.dsh/harness-port-hooks.json')}\n", DSH_PATCH))
-    if tool == "copilot":
+    if tool == "copilot" and "hooks" in kinds:
         # PascalCase event names switch Copilot to Claude's payload and matcher rules.
         edit(".copilot/hooks/harness-port.json", lambda _: dumps({"version": 1, "hooks": hook_groups(inv, tool)}))
-    if t.doc:
+    if t.doc and kinds & {"memory", "docs"}:
         current = read(DEST / t.doc) if (DEST / t.doc).exists() else ""
         if tool.startswith("trae") and not current:
             current = "---\nalwaysApply: true\n---\n"
@@ -547,6 +548,8 @@ def build(tool, inv, stage):
         for c in inv["commands"]:
             description, body = frontmatter(c)
             body = body.replace("$ARGUMENTS", "(the text the user typed after the command name)")
+            body = re.sub(r"!`([^`]+)`", r"run `\1`", body)  # Claude Code runs these itself and pastes the output
+            body = body.replace("[Claude Code](https://claude.com/claude-code)", t.name)
             edit(f"{t.cmd}/{c.stem}/SKILL.md", lambda _: (
                 f"---\nname: {c.stem}\ndescription: {json.dumps(description, ensure_ascii=False)}\n"
                 "disable-model-invocation: true\n---\n"
@@ -632,7 +635,7 @@ def digest(path):
 
 def write(todo):
     """Back everything up, then write. The manifest is what `undo` replays."""
-    backup = STATE / "backups" / time.strftime("%Y%m%d-%H%M%S")
+    backup = STATE / "backups" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backup.mkdir(parents=True, mode=0o700)
     manifest = []
     for i, (dest, src) in enumerate(todo):
@@ -802,6 +805,22 @@ def report(inv, tools):
     return "\n".join(out)
 
 
+def pick(inv, only, skip):
+    """Leave out every kind that was not asked for, and everything with one of these names."""
+    empty = {"memory": {"memory": []}, "docs": {"text": "", "docs": [], "project_skills": []}, "mcp": {"mcp": {}}, "commands": {"commands": []},
+             "skills": {"skills": [], "shared": set()}, "plugins": {"plugins": []}, "hooks": {"hooks": [], "project_hooks": []},
+             "permissions": {"perms": {"allow": [], "ask": [], "deny": []}}}
+    inv["kinds"] = set(only or KINDS)
+    for kind in set(KINDS) - inv["kinds"]:
+        inv.update(empty[kind])
+    inv["mcp"] = {k: v for k, v in inv["mcp"].items() if k not in skip}
+    inv["commands"] = [c for c in inv["commands"] if c.stem not in skip]
+    inv["skills"] = [s for s in inv["skills"] if s.name not in skip]
+    inv["shared"] -= skip
+    inv["plugins"] = [{**p, "skills": [s for s in p["skills"] if s.name not in skip]} for p in inv["plugins"] if p["name"] not in skip]
+    return inv
+
+
 def installed(probe):
     for p in probe.split("|"):
         if p.startswith("AppData"):
@@ -832,7 +851,8 @@ def main():
     ap.add_argument("action", nargs="?", default="plan", choices=["plan", "apply", "undo"])
     ap.add_argument("--to", help="comma-separated targets; default: every one installed. " + ", ".join(TARGETS))
     ap.add_argument("--diff", action="store_true", help="show the full diff of files that already exist")
-    ap.add_argument("--only", choices=["memory"], help="move just this")
+    ap.add_argument("--only", help="comma-separated kinds: " + ", ".join(KINDS) + "; or all")
+    ap.add_argument("--skip", help="comma-separated names of servers, commands, skills or plugins to leave out")
     ap.add_argument("--no-plugins", action="store_true", help="do not run the targets' plugin installers")
     ap.add_argument("--windows", nargs="?", const="auto", metavar="HOME", help="inside WSL: write to the Windows user folder (found by itself)")
     a = ap.parse_args()
@@ -849,12 +869,18 @@ def main():
             os.environ.get("WSL_DISTRO_NAME") and not DISTRO))
     if unknown := set(tools) - set(TARGETS):
         sys.exit(f"unknown target: {', '.join(unknown)}")
-    inv = {**scan(), "only": a.only}
-    if a.only:
-        inv.update(text="", docs=[], project_skills=[])
-    else:
+    choices = load(STATE / "choices.json")
+    split = lambda s: [x.strip() for x in (s or "").split(",") if x.strip()]
+    only, skip = ([] if a.only == "all" else split(a.only)), split(a.skip)
+    if not a.only and not a.skip and str(DEST) in choices:
+        only, skip = choices[str(DEST)]
+        print(f"as chosen last time: --only {','.join(only) or 'all'}" + f" --skip {','.join(skip)}" * bool(skip))
+    if unknown := set(only) - set(KINDS):
+        sys.exit(f"unknown kind: {', '.join(unknown)}; there are {', '.join(KINDS)}")
+    inv = pick(scan(), only, set(skip))
+    if inv["kinds"] & {"mcp", "commands", "hooks", "permissions"}:
         rulesync()
-    if a.action == "apply" and "deepseek" in tools and inv["hooks"] and not a.no_plugins and not a.only and not DISTRO:
+    if a.action == "apply" and "deepseek" in tools and inv["hooks"] and not a.no_plugins and not DISTRO:
         install_dsh_hooks()
     with tempfile.TemporaryDirectory(prefix="harness-port-") as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         tmp = Path(tmp).resolve()
@@ -891,7 +917,12 @@ def main():
             for parent in sorted(set(roots)):
                 print(f"  copy {roots.count(parent)} folders into {tilde(parent)}")
             todo.update(found)
-        text = report(inv, tools) if not a.only else f"{sum(m['count'] for m in inv['memory'])} memory files of {len(inv['memory'])} projects from {tilde(CURATED if inv['curated'] else CLAUDE)}"
+        text = report(inv, tools) if not only else "\n".join(f"- {kind}: {what}" for kind, what in {
+            "memory": f"{sum(m['count'] for m in inv['memory'])} files of {len(inv['memory'])} projects from {tilde(CURATED if inv['curated'] else CLAUDE)}",
+            "docs": f"{len(inv['docs'])} instruction files and {len(inv['project_skills'])} project skills, as pointers",
+            "mcp": ", ".join(inv["mcp"]), "commands": ", ".join(c.stem for c in inv["commands"]), "skills": ", ".join(s.name for s in inv["skills"]),
+            "plugins": ", ".join(p["name"] for p in inv["plugins"]), "hooks": str(len(inv["hooks"])),
+            "permissions": str(sum(map(len, inv["perms"].values())))}.items() if kind in only)
         print("\n" + text)
         if a.action == "plan":
             return print("\nPreview only, nothing was written. Run `port.py apply` to write it.")
@@ -900,7 +931,9 @@ def main():
         save(STATE / "report.md", text + "\n")
         if todo:
             print(f"\nwrote {len(todo)} files and links; backup in {tilde(write(list(todo.items())))}")
-        if not a.no_plugins and not a.only:
+        if only or skip or str(DEST) in choices:
+            save(STATE / "choices.json", json.dumps({**{k: v for k, v in choices.items() if k != str(DEST)}, **({str(DEST): [only, skip]} if only or skip else {})}))
+        if not a.no_plugins:
             for lines in pool.map(lambda t: install_plugins(t, inv), tools):
                 print("\n".join(lines)) if lines else None
 

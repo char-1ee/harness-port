@@ -71,6 +71,8 @@ def make(home):
     put(home, ".claude/skills/demo-skill/SKILL.md", "---\nname: demo-skill\ndescription: read logs\n---\nbody\n")
     put(home, ".claude/skills/taken/SKILL.md", "---\nname: taken\ndescription: clash\n---\n")
     put(home, ".claude/surprise.txt", "?")
+    put(home, "code/app-fix/.git", "gitdir: /x/.git/worktrees/app-fix\n")
+    put(home, "code/app-fix/CLAUDE.md", "same rules")
     put(home, ".claude.json", {"projects": {str(project): {"mcpServers": {"docs": {"command": "docs-server", "args": ["--x"]}}}}})
     put(home, ".claude/settings.json", {
         "newSetting": 1, "permissions": {"allow": ["Bash(brew list:*)", "Bash(git *)", "Bash(git commit -m ':*)"]},
@@ -192,6 +194,7 @@ def test_apply_and_undo():
         for rel in (".codex/AGENTS.md", ".gemini/GEMINI.md", ".hermes/SOUL.md", ".trae/user_rules/harness-port.md"):
             text = (home / rel).read_text(encoding="utf-8").replace("\\", "/")
             assert "haiku" in text and "memory/MEMORY.md" in text and "29 KB: list the headings" in text, rel
+        assert "app-fix" not in (home / ".codex/AGENTS.md").read_text(encoding="utf-8"), "lists a worktree"
         assert "auto_review" not in (home / ".codex/config.toml").read_text()
         assert "brew list *" in (home / ".config/opencode/opencode.jsonc").read_text()
         assert "docs-server" in (home / ".codex/config.toml").read_text()
@@ -264,6 +267,7 @@ def test_only_picked_memory():
         put(home, f".agents/memory/{key}/picked.md", "body\n")
         put(home, ".codex/AGENTS.md", "my own codex rule\n")
         start = snapshot(home)
+        cached_rulesync(home)
         port(home, "apply", "--only", "memory", "--to", "codex,antigravity")
         changed = {k for k, v in snapshot(home).items() if start.get(k) != v}
         assert {Path(k).as_posix() for k in changed} == {".codex/AGENTS.md", ".gemini/GEMINI.md"}, changed
@@ -272,7 +276,16 @@ def test_only_picked_memory():
         said = subprocess.run([sys.executable, str(REPO / "hook.py"), "antigravity", "SessionStart", "--project"], capture_output=True, text=True, encoding="utf-8",
                               input=json.dumps({"workspacePaths": [str(home / "code/app")]}), env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)}).stdout
         assert "PICKED HOOK" in said, said
-        port(home, "undo")
+        assert "as chosen last time: --only memory" in port(home, "plan", "--to", "codex,antigravity") and "no changes" in port(home, "plan", "--to", "codex")
+        port(home, "apply", "--only", "memory,docs,mcp,commands", "--skip", "taken", "--to", "codex,antigravity")
+        now = {k: v for k, v in snapshot(home).items() if start.get(k) != v}
+        names = {Path(k).as_posix() for k in now}
+        assert ".gemini/config/mcp_config.json" in names and ".gemini/config/skills/ship/SKILL.md" in names, names
+        assert not [n for n in names if "hooks" in n or "antigravity-cli" in n or n.startswith(".agents/skills")], names
+        assert "29 KB: list the headings" in (home / ".gemini/GEMINI.md").read_text(encoding="utf-8")
+        port(home, "apply", "--only", "mcp", "--skip", "docs", "--to", "antigravity")
+        assert "my own" in (home / ".codex/AGENTS.md").read_text(encoding="utf-8") and "PICKED HOOK" in (home / ".gemini/GEMINI.md").read_text(encoding="utf-8")
+        port(home, "undo"), port(home, "undo")
         assert snapshot(home) == start
 
 

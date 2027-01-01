@@ -31,7 +31,9 @@ python3 port.py undo
 
 恢复最近一次 `apply` 之前的文件。之后被你改过的文件不动,只告诉你原件在哪。插件不会被卸载。
 
-常用参数:`--to codex,opencode` 只处理指定工具(默认处理所有已安装的);`--diff` 显示已有文件的完整改动(密钥会遮盖);`--no-plugins` 不装插件;`--only memory` 只搬记忆,不动 MCP、hooks、技能和设置。
+常用参数:`--to codex,opencode` 只处理指定工具(默认处理所有已安装的);`--diff` 显示已有文件的完整改动(密钥会遮盖);`--no-plugins` 不装插件;`--only memory,docs,mcp` 只搬这几类;`--skip 名字,名字` 排除某些 MCP 服务器、命令、技能或插件。
+
+可选的类别:`memory` 记忆、`docs` 各项目 `CLAUDE.md` 的指路表、`mcp`、`commands` 斜杠命令、`skills` 技能、`plugins` 插件、`hooks`、`permissions` 允许规则。`apply` 会记住这次的选择,之后直接运行 `port.py apply` 就是按同样的选择刷新;`--only all` 恢复成全部。
 
 只依赖 Python 3.9 或更新版本。第一次运行会下载 [rulesync](https://github.com/dyoshikawa/rulesync) 53.1.0(开源的配置格式转换工具,80–100 MB,校验固定的 SHA-256)。
 
