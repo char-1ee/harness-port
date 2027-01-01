@@ -7,7 +7,7 @@ const CLAUDE_NAME = { shell: "Bash", bash: "Bash", read: "Read", edit: "Edit", w
 function exec(command, input, seconds, cwd) {
   return new Promise((resolve) => {
     let out = "", err = "";
-    const p = spawn("/bin/sh", ["-c", command], { cwd });
+    const p = spawn(command, { cwd, shell: true });
     const timer = setTimeout(() => p.kill(), seconds * 1000);
     const done = (code) => (clearTimeout(timer), resolve({ code, out, err }));
     p.stdout.setEncoding("utf8").on("data", (d) => (out += d));

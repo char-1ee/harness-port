@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Run a Claude Code hook command inside another agent.
 
-    hook.py <target> <Claude event> <command>
+    hook.py <target> <Claude event> <command, or b64:...> [shell]
     hook.py antigravity <its event> --project     see project.py
 
 Reads the target's event from stdin, gives the command the JSON Claude Code would
 have sent, and turns its answer back into what the target understands.
 """
+import base64
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 
@@ -16,6 +19,20 @@ import project
 
 ANTIGRAVITY = {"run_command": "Bash", "read_file": "Read", "write_file": "Write", "edit_file": "Edit"}
 ARGS = {"Path": "file_path", "Content": "content", "Target": "old_string", "Replacement": "new_string"}
+
+
+def to_wsl(value, key=""):
+    """Paths from an app on Windows, when this runs in WSL for it."""
+    if isinstance(value, dict):
+        return {k: to_wsl(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [to_wsl(v, key) for v in value]
+    if not isinstance(value, str) or not re.search("path|cwd|dir", key, re.I):
+        return value
+    path = value.replace("\\", "/")
+    if m := re.match(r"//wsl(?:\.localhost|\$)/[^/]+(/.*|$)", path, re.I):
+        return m[1] or "/"
+    return f"/mnt/{path[0].lower()}{path[2:]}" if re.match("[A-Za-z]:/", path) else value
 
 
 def to_claude(event, p):
@@ -48,8 +65,18 @@ def to_claude(event, p):
     return out
 
 
-def run(command, sent, timeout=None):
-    return subprocess.run(command, shell=True, input=json.dumps(sent, ensure_ascii=False), capture_output=True, text=True,
+def git_bash():
+    git = shutil.which("git")
+    places = [os.environ.get("CLAUDE_CODE_GIT_BASH_PATH"), git and os.path.join(os.path.dirname(git), r"..\bin\bash.exe"), r"C:\Program Files\Git\bin\bash.exe"]
+    return next((p for p in places if p and os.path.isfile(p)), None)
+
+
+def run(command, sent, timeout=None, shell=None):
+    if os.name == "nt":  # the same choice as Claude Code: Git Bash, PowerShell without it or when asked
+        bash = None if shell == "powershell" else git_bash()
+        command = [bash, "-c", command] if bash else ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+    return subprocess.run(command, shell=isinstance(command, str), input=json.dumps(sent, ensure_ascii=False), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace",
                           cwd=sent["cwd"] if os.path.isdir(sent["cwd"]) else None, timeout=timeout)
 
 
@@ -125,7 +152,7 @@ def project_event(event, p):
             todo.setdefault(h["command"], (cwd, h))
     for cwd, h in todo.values():
         try:
-            r = run(h["command"], dict(sent, cwd=cwd), h.get("timeout", 60))
+            r = run(h["command"], dict(sent, cwd=cwd), h.get("timeout", 60), h.get("shell"))
         except subprocess.TimeoutExpired:
             continue
         _, context, denied, reason = read_answer(event, r.returncode, r.stdout, r.stderr)
@@ -143,18 +170,26 @@ def project_event(event, p):
 
 
 def main():
-    target, event, command = sys.argv[1:4]
+    target, event, command, *shell = sys.argv[1:]
+    if command.startswith("b64:"):
+        command = base64.urlsafe_b64decode(command[4:]).decode()
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     try:
-        payload = json.loads(sys.stdin.read() or "{}")
+        received = json.loads(sys.stdin.read() or "{}")
     except ValueError:
-        payload = {}
+        received = {}
+    distro = os.environ.get("WSL_DISTRO_NAME")
+    payload = to_wsl(received) if distro else received
     if command == "--project":
+        if payload != received:
+            project.NOTE = f" The paths are inside WSL: in Windows, /home/me/app is \\\\wsl.localhost\\{distro}\\home\\me\\app."
         print(json.dumps(project_event(event, payload), ensure_ascii=False))
         return 0
     if target == "hermes" and event == "SessionStart" and not (payload.get("extra") or {}).get("is_first_turn"):
         return 0  # runs on every model call there; Claude's event is once per session
     sent = to_claude(event, payload)
-    r = run(command, sent)
+    r = run(command, sent, shell=shell[0] if shell else None)
     code, out, err = from_claude(target, event, payload, r.returncode, r.stdout, r.stderr)
     sys.stdout.write(out)
     sys.stderr.write(err)

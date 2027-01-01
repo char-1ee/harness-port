@@ -5,17 +5,23 @@ CLAUDE.local.md, Claude's memory, .claude/skills or a project's own hooks. hook.
 on every session, so new projects and worktrees need no setup and edits apply at once.
 """
 import json
+import os
 import re
 from pathlib import Path
 
 HOME = Path.home()
 BIG = 24_000  # bytes; anything larger is only pointed at
 PENDING = HOME / ".local/state/harness-port/pending"
+NOTE = ""  # added to the first line of the context
+
+
+def read(path):
+    return Path(path).read_text(encoding="utf-8", errors="replace")
 
 
 def load(path):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(read(path))
     except (OSError, ValueError):
         return {}
 
@@ -33,7 +39,7 @@ def repository(cwd):
         if git.is_dir():
             return d, d
         if git.is_file():
-            m = re.match(r"gitdir: (.+)/\.git/worktrees/", git.read_text())
+            m = re.match(r"gitdir: (.+)/\.git/worktrees/", read(git))
             return d, Path(m.group(1)) if m else d
     return None, None
 
@@ -47,7 +53,7 @@ def documents(cwd):
         native = f.name == "AGENTS.md" and root and (f.parent == root or root in f.parents)
         if f.is_file() and f.resolve() not in [x.resolve() for x in out] and not native:
             out.append(f)
-            for name in re.findall(r"^\s*@(\S+)\s*$", f.read_text(errors="replace"), re.M):
+            for name in re.findall(r"^\s*@(\S+)\s*$", read(f), re.M):
                 add(Path(name).expanduser() if name.startswith("~") else f.parent / name)
 
     for d in chain(cwd):
@@ -82,7 +88,7 @@ def context(cwds):
     each = lambda find: list(dict.fromkeys(x for cwd in cwds for x in find(cwd)))
     indexes = each(lambda cwd: filter(None, [memory(cwd)]))
     for f in [*each(documents), *indexes]:
-        text = f.read_text(errors="replace")
+        text = read(f)
         size = len(text.encode())
         if size > BIG and f not in indexes:
             out.append(f"{f} applies here but is {size // 1024} KB: list its headings, then read the parts you need.")
@@ -99,13 +105,14 @@ def context(cwds):
     if found:
         out.append("Project skills. When a task matches, or the user types the name, read the file and follow it:\n"
                    + "\n".join(f"- {name}: {when or 'no description'} ({f})" for name, when, f in found))
-    return "\n\n---\n\n".join(["Loaded from this folder, as Claude Code does at startup.", *out]) if out else ""
+    return "\n\n---\n\n".join(["Loaded from this folder, as Claude Code does at startup." + NOTE, *out]) if out else ""
 
 
 def trusted(cwd):
     """Project hooks are code from the repository: run them only where Claude Code may, too."""
-    projects = load(HOME / ".claude.json").get("projects", {})
-    return any(projects.get(str(d), {}).get("hasTrustDialogAccepted") for d in [HOME, *chain(cwd)])
+    # normcase: on Windows Claude Code writes C:/Users/me where Path says C:\Users\me
+    projects = {os.path.normcase(k): v for k, v in load(HOME / ".claude.json").get("projects", {}).items()}
+    return any(projects.get(os.path.normcase(d), {}).get("hasTrustDialogAccepted") for d in [HOME, *chain(cwd)])
 
 
 def hooks(cwd, event, tool=None):
@@ -132,7 +139,7 @@ def defer(conversation, text):
     replace the tool's result, and its docs do not promise that the hook gets to see it (1.6.4
     does send it), so adding to the result could lose it."""
     PENDING.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(pending_file(conversation), "a") as f:
+    with open(pending_file(conversation), "a", encoding="utf-8") as f:
         f.write(text + "\n\n")
 
 
@@ -140,6 +147,6 @@ def deferred(conversation):
     f = pending_file(conversation)
     if not f.exists():
         return ""
-    text = f.read_text()
+    text = read(f)
     f.unlink()
     return text.strip()

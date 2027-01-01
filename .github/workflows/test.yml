@@ -1,0 +1,18 @@
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-latest, python: "3.12"}
+          - {os: ubuntu-latest, python: "3.9"}
+          - {os: windows-latest, python: "3.9"}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}"}
+      - run: python -c "import glob, subprocess, sys; sys.exit(any([subprocess.call([sys.executable, t]) for t in sorted(glob.glob('test_*.py'))]))"

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""python3 test_port.py: apply to a made-up home, twice, then undo.
+"""python3 test_port.py: apply to a made-up home, twice, then undo. Runs on macOS, Linux and Windows.
 
 Checks what would hurt most if it broke: losing config that was already there,
 writing twice, and an undo that does not restore the starting state.
 """
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -14,7 +15,9 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-RULESYNC = Path.home() / ".local/state/harness-port/rulesync-53.1.0"
+WIN = os.name == "nt"
+RULESYNC = Path.home() / ".local/state/harness-port" / ("rulesync-53.1.0" + ".exe" * WIN)
+PYTHON = f"'{Path(sys.executable).as_posix()}'"
 ALL = "codex,opencode,antigravity,deepseek,grok,copilot,qwen,kimi,pi,hermes,cursor,trae,trae-cn"
 MINE = {"mcpServers": {"mine": {"command": "my-server", "args": []}}}
 HOOK = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "my-own-hook"}]}]}}
@@ -39,12 +42,23 @@ EXISTING = {
 def put(home, rel, text):
     f = home / rel
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(text if isinstance(text, str) else json.dumps(text))
+    f.write_text(text if isinstance(text, str) else json.dumps(text), encoding="utf-8")
 
 
 def snapshot(home):
     return {str(f.relative_to(home)): os.readlink(f) if f.is_symlink() else f.read_bytes()
-            for f in home.rglob("*") if (f.is_symlink() or f.is_file()) and ".local/state" not in str(f)}
+            for f in home.rglob("*") if (f.is_symlink() or f.is_file()) and ".local/state" not in f.as_posix()}
+
+
+def folders(home):
+    return {f for f in home.rglob("*") if f.is_dir() and ".local" not in f.as_posix()}
+
+
+def cached_rulesync(home):
+    """Reuse the pinned binary instead of downloading 80 MB."""
+    if RULESYNC.exists():
+        (home / ".local/state/harness-port").mkdir(parents=True)
+        shutil.copy2(RULESYNC, home / ".local/state/harness-port")
 
 
 def make(home):
@@ -66,21 +80,23 @@ def make(home):
                       "print(json.dumps({\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"TOOL_HOOK_OK\"}}))'"}]}]}})
 
 
-def port(home, *args):
-    r = subprocess.run([sys.executable, str(REPO / "port.py"), *args], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+def port(home, *args, **env):
+    r = subprocess.run([sys.executable, str(REPO / "port.py"), *args], env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), **env},
+                       capture_output=True, text=True, encoding="utf-8")
     assert r.returncode == 0, r.stdout + r.stderr
     return r.stdout
 
 
 def hook(target, event, command, payload):
-    r = subprocess.run([sys.executable, str(REPO / "hook.py"), target, event, command], input=json.dumps(payload), capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(REPO / "hook.py"), target, event, command], input=json.dumps(payload), capture_output=True,
+                       text=True, encoding="utf-8")
     return r.returncode, json.loads(r.stdout or "{}")
 
 
 def test_hooks():
     ask = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}, "workspacePaths": ["/"]}
-    see = "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({\"hookSpecificOutput\":{\"additionalContext\":d[\"tool_name\"]+d[\"tool_input\"][\"command\"]+d[\"cwd\"]}}))'"
-    once = "/usr/bin/python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)[\"stop_hook_active\"] else 2)'"
+    see = PYTHON + " -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({\"hookSpecificOutput\":{\"additionalContext\":d[\"tool_name\"]+d[\"tool_input\"][\"command\"]+d[\"cwd\"]}}))'"
+    once = PYTHON + " -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)[\"stop_hook_active\"] else 2)'"
     assert hook("antigravity", "Stop", once, {"continuationActive": False})[1]["decision"] == "continue"
     assert hook("antigravity", "Stop", once, {"continuationActive": True})[1]["decision"] == "stop"
     assert hook("antigravity", "PreToolUse", "echo no >&2; exit 2", ask) == (0, {"decision": "deny", "reason": "no"})
@@ -92,6 +108,10 @@ def test_hooks():
     assert hook("kimi", "PostToolUse", see, {"tool_input": {"command": "ls"}, "tool_output": "a" * 2000, "cwd": "/"}) == (0, {}), "would cut the result short"
     assert hook("copilot", "SessionStart", "echo hey", {})[1]["additionalContext"] == "hey"
     assert hook("codex", "PreToolUse", "exit 2", {"tool_input": {"command": "x"}})[0] == 2
+    if WIN:
+        r = subprocess.run([sys.executable, str(REPO / "hook.py"), "codex", "SessionStart", "Write-Output 'hey'; exit 0", "powershell"],
+                           input="{}", capture_output=True, text=True, encoding="utf-8")
+        assert json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] == "hey", r
 
 
 def test_antigravity_project():
@@ -105,21 +125,21 @@ def test_antigravity_project():
         put(home, "code/team/.claude/settings.local.json", {"hooks": {"UserPromptSubmit": [{"hooks": [say("TEAM REMINDER")]}]}})
         put(home, "code/repo/.git/HEAD", "x")
         put(home, "code/repo/CLAUDE.local.md", "ONLY IN MAIN CHECKOUT")
-        put(home, "code/team/_wt/repo-fix/.git", f"gitdir: {repo}/.git/worktrees/repo-fix\n")
+        put(home, "code/team/_wt/repo-fix/.git", f"gitdir: {repo.as_posix()}/.git/worktrees/repo-fix\n")
         put(home, "code/team/_wt/repo-fix/CLAUDE.md", "@AGENTS.md\n@extra.md\n")
         put(home, "code/team/_wt/repo-fix/AGENTS.md", "NATIVE")
         put(home, "code/team/_wt/repo-fix/extra.md", "IMPORTED")
         put(home, "code/team/_wt/repo-fix/app/CLAUDE.local.md", "HUGE" * 10_000)
         put(home, "code/team/_wt/repo-fix/.claude/skills/launch/SKILL.md", "---\nname: launch\ndescription: start it\n---\n")
         put(home, "code/team/_wt/repo-fix/.claude/settings.json", {"hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": [
-            {"type": "command", "command": "/usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)[\"tool_input\"][\"file_path\"])' > \"$HOME/edited\""}, say("FORMATTED")]}]}})
+            {"type": "command", "command": PYTHON + " -c 'import json,sys; print(json.load(sys.stdin)[\"tool_input\"][\"file_path\"])' > \"$HOME/edited\""}, say("FORMATTED")]}]}})
         put(home, f".claude/projects/{key(repo)}/memory/MEMORY.md", "REPO MEMORY")
         put(home, f".claude/projects/{key(team)}/memory/MEMORY.md", "TEAM MEMORY")
 
         def fire(event, cwd, **payload):
             payload = {"conversationId": "c/1", "cwd": str(cwd), "workspacePaths": [str(cwd)], **payload}
             r = subprocess.run([sys.executable, str(REPO / "hook.py"), "antigravity", event, "--project"], input=json.dumps(payload),
-                               env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+                               env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)}, capture_output=True, text=True, encoding="utf-8")
             assert r.returncode == 0, r.stderr
             return json.loads(r.stdout)
         said = lambda reply: "".join(x["systemMessage"]["systemMessage"] for x in reply.get("injectSteps", []))
@@ -157,9 +177,7 @@ def test_apply_and_undo():
         make(home)
         for rel, text in EXISTING.items():
             put(home, rel, text)
-        if RULESYNC.exists():  # reuse the pinned binary instead of downloading 80 MB
-            (home / ".local/state/harness-port").mkdir(parents=True)
-            os.link(RULESYNC, home / ".local/state/harness-port" / RULESYNC.name) if RULESYNC.stat().st_dev == home.stat().st_dev else shutil.copy2(RULESYNC, home / ".local/state/harness-port")
+        cached_rulesync(home)
         start = snapshot(home)
         plan = port(home, "plan", "--to", ALL)
         assert snapshot(home) == start, "preview wrote something"
@@ -168,16 +186,20 @@ def test_apply_and_undo():
         port(home, "apply", "--no-plugins", "--to", ALL)
         after = snapshot(home)
         for rel, text in EXISTING.items():
-            now = (home / rel).read_text()
+            now = (home / rel).read_text(encoding="utf-8")
             for word in ("my comment", "my-server", "my-own-hook", "mine", "my own codex rule", "I am Hermes"):
                 assert word not in text or word in now, f"{rel} lost '{word}'"
         for rel in (".codex/AGENTS.md", ".gemini/GEMINI.md", ".hermes/SOUL.md", ".trae/user_rules/harness-port.md"):
-            text = (home / rel).read_text()
+            text = (home / rel).read_text(encoding="utf-8").replace("\\", "/")
             assert "haiku" in text and "memory/MEMORY.md" in text and "29 KB: list the headings" in text, rel
         assert "auto_review" not in (home / ".codex/config.toml").read_text()
         assert "brew list *" in (home / ".config/opencode/opencode.jsonc").read_text()
         assert "docs-server" in (home / ".codex/config.toml").read_text()
-        assert not (home / ".agents/skills/taken").is_symlink() and (home / ".agents/skills/demo-skill").is_symlink()
+        assert (home / ".agents/skills/taken/SKILL.md").read_text() == "mine\n"
+        assert (home / ".agents/skills/demo-skill").is_symlink() != WIN and "read logs" in (home / ".agents/skills/demo-skill/SKILL.md").read_text()
+        ported = json.loads((home / ".codex/hooks.json").read_text(encoding="utf-8"))["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        ran = subprocess.run(ported, shell=True, input="{}", capture_output=True, text=True, encoding="utf-8")
+        assert "START_HOOK_OK" in ran.stdout, ported + ran.stdout + ran.stderr
         assert not [k for k, v in after.items() if isinstance(v, bytes) and b"harness-port-" in v], "staging path leaked"
         again = port(home, "apply", "--no-plugins", "--to", ALL)
         assert snapshot(home) == after, "second apply changed something:\n" + again
@@ -185,8 +207,55 @@ def test_apply_and_undo():
         assert snapshot(home) == start, "undo did not restore the starting state"
 
 
-if __name__ == "__main__":
-    test_hooks()
-    test_antigravity_project()
-    test_apply_and_undo()
-    print("ok")
+def test_windows_from_wsl():
+    """Claude Code in WSL, the other tools on Windows: nothing written there may depend on links or on reading WSL."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home, windows = Path(tmp).resolve() / "linux", Path(tmp).resolve() / "windows"
+        make(home)
+        put(home, ".claude.json", {**json.loads((home / ".claude.json").read_text()), "mcpServers": {
+            "local": {"command": "sh", "args": ["-c", "a b"], "env": {"TOKEN": "t"}}, "web": {"type": "http", "url": "https://example.com/mcp"}}})
+        put(home, "code/app/CLAUDE.md", "APP RULE")
+        put(windows, ".codex/config.toml", '# my comment\r\nmodel = "x"\r\n\r\n[mcp_servers.mine]\r\ncommand = "my-server"\r\n')
+        put(windows, ".agents/skills/taken/SKILL.md", "mine\n")
+        cached_rulesync(home)
+        start, start_folders, source = snapshot(windows), folders(windows), snapshot(home)
+        go = lambda *args: port(home, *args, WSL_DISTRO_NAME="Ubuntu")
+        both = ("--windows", str(windows), "--to", "codex,antigravity,opencode,cursor")
+        go("plan", *both)
+        assert snapshot(windows) == start, "preview wrote something"
+        go("apply", *both)
+        after = snapshot(windows)
+        assert snapshot(home) == source, "wrote into the WSL home"
+        assert not [f for f in windows.rglob("*") if f.is_symlink()], "Windows cannot follow links made in WSL"
+        assert after[".agents/skills/taken/SKILL.md"] == b"mine\n" and b"read logs" in after[".agents/skills/demo-skill/SKILL.md"]
+        config = after[".codex/config.toml"].decode()
+        for wanted in ("# my comment\r\n", "my-server", 'command = "wsl.exe"', '"a b"', 'WSLENV = "TOKEN/u"', "https://example.com/mcp"):
+            assert wanted in config, wanted
+        text = after[".codex/AGENTS.md"].decode()
+        key = re.sub(r"[^A-Za-z0-9]", "-", str(home / "code/app"))
+        shown = re.escape("\\memory\\" + key + "\\MEMORY.md")
+        assert re.search(shown, text) and f"{home}/.claude/projects/{key}/memory/MEMORY.md" in text and after[f".harness-port/memory/{key}/MEMORY.md"]
+        assert "file://wsl.localhost/Ubuntu/" in after[".config/opencode/plugins/harness-port.js"].decode()
+        assert str(tmp).encode() not in b"".join(v for k, v in after.items() if "antigravity" not in k and k.endswith("hooks.json")).replace(str(REPO).encode(), b"")
+
+        command = json.loads(after[".codex/hooks.json"])["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        prefix = "wsl.exe -d Ubuntu --exec "
+        assert command.startswith(prefix) and not set(command) & set("'$|&;<>"), command
+        ran = subprocess.run(command[len(prefix):], shell=True, input="{}", capture_output=True, text=True)
+        assert "START_HOOK_OK" in ran.stdout, ran.stderr
+        # An app on Windows names the folder its own way.
+        unc = "\\\\wsl.localhost\\Ubuntu" + str(home / "code/app").replace("/", "\\")
+        ran = subprocess.run([sys.executable, str(REPO / "hook.py"), "antigravity", "SessionStart", "--project"], capture_output=True, text=True,
+                             input=json.dumps({"workspacePaths": [unc]}), env={**os.environ, "HOME": str(home), "WSL_DISTRO_NAME": "Ubuntu"})
+        assert "APP RULE" in ran.stdout and "inside WSL" in ran.stdout, ran.stdout + ran.stderr
+
+        go("apply", *both)
+        assert snapshot(windows) == after, "second apply changed something"
+        port(home, "undo")
+        assert snapshot(windows) == start and folders(windows) == start_folders, "undo did not restore the starting state"
+
+
+if __name__ == "__main__":  # or name the ones to run
+    for name in sys.argv[1:] or ["test_hooks", "test_antigravity_project", "test_apply_and_undo", *["test_windows_from_wsl"] * (sys.platform == "linux")]:
+        globals()[name]()
+    print("ok on", platform.platform())

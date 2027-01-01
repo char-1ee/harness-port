@@ -4,17 +4,21 @@
     port.py             preview: what would change, and what cannot move and why
     port.py apply       back up, write, install plugins
     port.py undo        put back the files the last apply changed
+    port.py --windows   inside WSL: for the apps installed on Windows, not in WSL
 
+Runs on macOS, Linux, WSL2 and Windows.
 Every target is generated inside a throwaway HOME first and then compared with
 the real one, so preview and apply share one code path and rulesync (which does
 the format conversion) never touches real config.
 """
 import argparse
+import base64
 import concurrent.futures
 import difflib
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -25,19 +29,30 @@ import time
 import urllib.request
 from pathlib import Path
 
+WIN = os.name == "nt"
 HOME = Path.home()
+DEST, DISTRO = HOME, ""  # the home that is written to; --windows makes it the Windows one and names this WSL distribution
 REPO = Path(__file__).resolve().parent
 STATE = HOME / ".local/state/harness-port"
 CLAUDE = HOME / ".claude"
-RULESYNC_URL = "https://github.com/dyoshikawa/rulesync/releases/download/v53.1.0/rulesync-darwin-arm64"
-RULESYNC_SHA = "99190a3be725eaa82764bb37566ebc5cb5921dc9dc2cdb2626f04e4c5ea59e50"
+RULESYNC_URL = "https://github.com/dyoshikawa/rulesync/releases/download/v53.1.0/rulesync-"
+RULESYNC_SHA = {
+    "darwin-arm64": "99190a3be725eaa82764bb37566ebc5cb5921dc9dc2cdb2626f04e4c5ea59e50",
+    "darwin-x64": "94dd7144cd9eff06cbbf08794f3c507bc868e0b867342098ffb8cde2eeede791",
+    "linux-arm64": "74ed465e0d1f0caca4abade1be712d2bb3fbcdfccb7d60509d9d5af7274afb20",
+    "linux-x64": "45cd4e7218195da1b9827b6c595fbbb21b52d77a3eb878b69ebddf50086f3e5d",
+    "windows-x64.exe": "c0b2b50007757cb3eadc6626d54fb2fe3e8663586d0a24ad5ba44a7b9ec10655",
+}
+MARK = ".harness-port"  # in every folder that was copied because it could not be linked
+MIRROR = ".harness-port/memory"
 BEGIN, END = "<!-- harness-port:begin (generated, edits here are lost) -->", "<!-- harness-port:end -->"
 SECRET = re.compile(r"((?:key|token|secret|password|auth)\w*[\"']?\s*[:=]\s*).+", re.I)
 BIG = 24_000  # bytes; the smallest per-file limit among the targets (Antigravity)
 
 
 class T:
-    """One target. `doc`: its user-level instruction file. `cmd`: where a slash
+    """One target. `probe`: what shows it is installed (command, macOS app, folder in a
+    Windows home). `doc`: its user-level instruction file. `cmd`: where a slash
     command becomes a skill (None = rulesync writes a real command). `link`: where
     skills must be linked because the tool does not read ~/.agents/skills.
     `keep`: shared config files the user may already have; ours is merged in."""
@@ -48,11 +63,11 @@ class T:
 
 
 TARGETS = {
-    "codex": T("Codex", "codex", "codexcli", "mcp hooks permissions", ".codex/AGENTS.md",
+    "codex": T("Codex", "codex|AppData/Local/Packages/OpenAI.Codex_*", "codexcli", "mcp hooks permissions", ".codex/AGENTS.md",
                cmd=".codex/skills", keep=(".codex/config.toml", ".codex/hooks.json")),
     "opencode": T("OpenCode", "opencode", "opencode", "mcp permissions commands", ".config/opencode/AGENTS.md",
                   keep=(".config/opencode/opencode.jsonc", ".config/opencode/opencode.json")),
-    "antigravity": T("Antigravity", "agy", "antigravity-cli", "mcp hooks permissions", ".gemini/GEMINI.md",
+    "antigravity": T("Antigravity", "agy|AppData/Local/Programs/antigravity", "antigravity-cli", "mcp hooks permissions", ".gemini/GEMINI.md",
                      cmd=".gemini/config/skills",
                      keep=(".gemini/config/mcp_config.json", ".gemini/config/hooks.json", ".gemini/antigravity-cli/settings.json")),
     "deepseek": T("DeepSeek Harness", "dsh", "dsh", "mcp", ".dsh/AGENTS.md", cmd=".dsh/skills", keep=(".dsh/cordis.patch.yml",)),
@@ -65,10 +80,10 @@ TARGETS = {
     "pi": T("Pi", "pi", "pi", "mcp commands", ".pi/agent/AGENTS.md", keep=(".pi/agent/settings.json", ".pi/agent/mcp.json")),
     "hermes": T("Hermes", "hermes", "hermesagent", "mcp hooks commands", ".hermes/SOUL.md",
                 link=".hermes/skills", keep=(".hermes/config.yaml",)),
-    "cursor": T("Cursor", "/Applications/Cursor.app", "cursor", "mcp commands", None, keep=(".cursor/mcp.json",)),
-    "trae": T("Trae", "/Applications/Trae.app", "trae", "hooks permissions commands", ".trae/user_rules/harness-port.md",
+    "cursor": T("Cursor", "cursor|/Applications/Cursor.app|AppData/Local/Programs/cursor", "cursor", "mcp commands", None, keep=(".cursor/mcp.json",)),
+    "trae": T("Trae", "trae|/Applications/Trae.app|AppData/Local/Programs/Trae", "trae", "hooks permissions commands", ".trae/user_rules/harness-port.md",
               link=".trae/skills", keep=(".trae/hooks.json", ".trae/permission/global.json")),
-    "trae-cn": T("Trae CN", "/Applications/Trae CN.app", None, "", ".trae-cn/user_rules/harness-port.md", link=".trae-cn/skills"),
+    "trae-cn": T("Trae CN", "trae-cn|/Applications/Trae CN.app|AppData/Local/Programs/Trae CN", None, "", ".trae-cn/user_rules/harness-port.md", link=".trae-cn/skills"),
 }
 
 # These two read Claude Code's own hooks, skills and plugins (Grok also its CLAUDE.md, commands,
@@ -90,7 +105,7 @@ EVENTS = {
 # this tool has never heard of is reported instead of silently skipped.
 RUNTIME = set("""backups cache daemon daemon-auth-cooldown daemon-auth-status.json debug downloads file-history history.jsonl ide jobs
 paste-cache plans session-env sessions shell-snapshots spares state stats-cache.json telemetry todos statsig tasks .DS_Store .claude.json
-.last-cleanup .last-update-result.json rm-guard""".split())
+.last-cleanup .last-update-result.json rm-guard .credentials.json remote mcp-needs-auth-cache.json gh-pr-status-cache.json""".split())
 HANDLED = set("CLAUDE.md commands hooks plugins projects settings.json settings.local.json skills".split())
 INTERNAL = "a Claude Code interface or behaviour switch"
 NO_EQUIVALENT = {
@@ -104,21 +119,78 @@ NO_EQUIVALENT = {
 SETTINGS_HANDLED = {"permissions", "hooks", "enabledPlugins", "extraKnownMarketplaces", "$schema"}
 
 
+def read(path):
+    """The text as it is on disk. Windows would guess the encoding and change the line ends."""
+    return Path(path).read_bytes().decode("utf-8-sig", "surrogateescape")
+
+
+def save(path, text):
+    path.write_bytes(text.encode("utf-8", "surrogateescape"))
+
+
 def load(path, default=None):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(read(path))
     except (FileNotFoundError, NotADirectoryError):
         return {} if default is None else default
 
 
+def shown(path):
+    """A path the way the target's own programs write it."""
+    if not DISTRO:
+        return str(path)
+    m = re.match(r"/mnt/([a-z])(/.*|$)", str(path))
+    return (f"{m[1].upper()}:{m[2]}" if m else f"//wsl.localhost/{DISTRO}{path}").replace("/", "\\")
+
+
 def tilde(p):
-    return str(p).replace(str(HOME), "~", 1)
+    return shown(p) if DISTRO and DEST in Path(p).parents else str(p).replace(str(HOME), "~", 1)
+
+
+def unspaced(path):
+    """A Windows path that cmd.exe, PowerShell and Git Bash all take without quotes."""
+    if WIN and " " in str(path):
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1000)
+        ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 1000)
+        path = buf.value or path
+    return str(path).replace("\\", "/") if WIN else str(path)
+
+
+HOOK = unspaced(REPO / "hook.py")
+
+
+def hook_command(tool, event, command, shell=""):
+    """The command line that runs hook.py from inside the target."""
+    if not (WIN or DISTRO):
+        python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else shlex.quote(sys.executable)
+        return f"{python} {shlex.quote(HOOK)} {tool} {event} {shlex.quote(command)}"
+    # Which shell reads this differs per target, and they quote differently: leave nothing to quote.
+    if command != "--project":
+        command = "b64:" + base64.urlsafe_b64encode(command.encode()).decode()
+    python = unspaced(sys.executable)
+    start = ["wsl.exe", "-d", DISTRO, "--exec", "/usr/bin/python3"] if DISTRO else ["python" if " " in python else python]
+    return " ".join([*start, f'"{HOOK}"' if " " in HOOK else HOOK, tool, event, command, shell]).strip()
+
+
+def server_from_windows(server):
+    """An MCP server that was set up in WSL, started by an app on Windows."""
+    if "command" not in server:
+        return server
+    env = dict(server.get("env") or {})
+    exe = shutil.which(server["command"])
+    path = env.pop("PATH", None) or ":".join(dict.fromkeys([*([str(Path(exe).parent)] if exe else []), "/usr/local/bin", "/usr/bin", "/bin"]))
+    out = {**server, "command": "wsl.exe",
+           "args": ["-d", DISTRO, "--exec", "/usr/bin/env", f"PATH={path}", server["command"], *server.get("args", [])]}
+    if env:  # Windows variables reach WSL only when WSLENV names them
+        out["env"] = {**env, "WSLENV": ":".join(f"{k}/u" for k in env)}
+    return out
 
 
 def is_same_as_agents(md):
     """CLAUDE.md that is only a pointer to the AGENTS.md next to it."""
     agents = md.parent / "AGENTS.md"
-    return agents.exists() and (md.resolve() == agents.resolve() or md.read_text(errors="replace").strip() in ("@AGENTS.md", "@./AGENTS.md"))
+    return agents.exists() and (md.resolve() == agents.resolve() or read(md).strip() in ("@AGENTS.md", "@./AGENTS.md"))
 
 
 def scan():
@@ -135,7 +207,7 @@ def scan():
         if not n:
             continue
         key = d.parent.name
-        where = [p for p in projects if re.sub(r"[^A-Za-z0-9]", "-", str(p)) == key]
+        where = [p for p in projects if os.path.normcase(re.sub(r"[^A-Za-z0-9]", "-", str(p))) == os.path.normcase(key)]
         # A project folder that has since moved keeps its memory under the old name.
         moved = [q for p in where if not p.is_dir() for q in live if q.name == p.name]
         memory.append({"dir": d, "count": n, "where": moved or where, "moved": bool(moved)})
@@ -204,7 +276,7 @@ def scan():
                         "skills": sorted(f.parent for f in root.glob("skills/*/SKILL.md"))})
 
     return {
-        "text": (CLAUDE / "CLAUDE.md").read_text() if (CLAUDE / "CLAUDE.md").exists() else "",
+        "text": read(CLAUDE / "CLAUDE.md") if (CLAUDE / "CLAUDE.md").exists() else "",
         "memory": memory, "docs": docs, "project_skills": skills_in_project, "project_allow": allow_in_project, "project_hooks": hooks_in_project,
         "skills": sorted(d for d in CLAUDE.glob("skills/*") if (d / "SKILL.md").exists()),
         "shared": {d.name for d in HOME.glob(".agents/skills/*")},
@@ -217,8 +289,9 @@ def scan():
 
 
 def frontmatter(path):
-    m = re.match(r"---\n(.*?)\n---\n?(.*)", path.read_text(), re.S)
-    head, body = m.groups() if m else ("", path.read_text())
+    text = read(path).replace("\r\n", "\n")
+    m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+    head, body = m.groups() if m else ("", text)
     d = re.search(r"^description:\s*(.+?)(?=\n\S|\Z)", head, re.M | re.S)
     text = " ".join(d.group(1).split()).lstrip(">|-+ ").strip("\"'") if d else ""
     return text, body
@@ -227,19 +300,25 @@ def frontmatter(path):
 def instructions(inv, tool):
     """The block that stands in for what Claude Code loads by itself."""
     out = [BEGIN]
-    if tool != "grok":  # Grok reads ~/.claude/CLAUDE.md natively
+    if tool != "grok" or DISTRO:  # Grok reads ~/.claude/CLAUDE.md natively
         out += [inv["text"].rstrip(), ""]
     out += ["# Context shared with Claude Code", "",
             "Claude Code loads the files below automatically. You do not, so read them yourself when they apply."]
+    if DISTRO:
+        out += ["", f"These folders are inside WSL ({DISTRO}): `/home/me/app` there is `{shown('/home/me/app')}` in Windows. Use the form your shell takes."]
     if inv["memory"]:
         out += ["", "## Memory", "",
                 "If the working directory is one of these or inside one, read the index before starting work unless it is already in "
                 "your context, then open only the "
                 "topic files it links to that matter for the task. Notes were true when written: check that a file, flag or "
                 "function still exists before relying on it. When asked to remember something, add a topic file in the same folder "
-                "in the same format and one line in the index. Claude Code reads the same files.", "",
-                "| Working directory | Memory index |", "|---|---|"]
-        out += [f"| {', '.join(map(str, m['where'])) or m['dir'].parent.name} | {m['dir']}/MEMORY.md |" for m in inv["memory"]]
+                "in the same format and one line in the index. Claude Code reads the same files.", ""]
+        if DISTRO:
+            out += ["A Windows sandbox usually may not read files in WSL. The last column is a copy it can read, as old as the last "
+                    "`port.py apply`. Never write to the copy.", ""]
+        out += ["| Working directory | Memory index |" + " Copy to read from Windows |" * bool(DISTRO), "|---|---|" + "---|" * bool(DISTRO)]
+        out += [f"| {', '.join(map(str, m['where'])) or m['dir'].parent.name} | {m['dir'] / 'MEMORY.md'} |"
+                + f" {shown(DEST / MIRROR / m['dir'].parent.name / 'MEMORY.md')} |" * bool(DISTRO) for m in inv["memory"]]
     if inv["docs"]:
         out += ["", "## Project instructions", "",
                 "Before working in a directory, read every file listed for it and for its parents unless it is already in your "
@@ -281,9 +360,9 @@ def with_config(old, new, rel):
     else:
         names = lambda s: set(re.findall(r"^[A-Za-z_]\w*:", s, re.M))
         loose = False
-        old = re.sub(r"^\[\][ \t]*\n", "", old, flags=re.M)  # an empty top-level list
+        old = re.sub(r"^\[\][ \t]*\r?\n", "", old, flags=re.M)  # an empty top-level list
         for key in names(new):
-            old = re.sub(rf"^{key} *(\{{\}}|\[\]|null|~)? *\n(?! |-)", "", old, flags=re.M)
+            old = re.sub(rf"^{key} *(\{{\}}|\[\]|null|~)? *\r?\n(?! |-)", "", old, flags=re.M)
     new = re.sub(r"^\w+ = \[\]\n?", "", new, flags=re.M) if loose else new  # an empty list says nothing
     loose = loose and bool(re.match(r"\s*[A-Za-z_]", new)) and bool(names(old) or "[[" in old)
     clash = names(old) & names(new)
@@ -300,13 +379,13 @@ def hook_groups(inv, tool):
         if h.get("type", "command") != "command":
             continue
         command = h["command"].replace("Claude Code", TARGETS[tool].name)
-        wrapped = f"/usr/bin/python3 {shlex.quote(str(REPO / 'hook.py'))} {tool} {h['event']} {shlex.quote(command)}"
+        wrapped = hook_command(tool, h["event"], command, h.get("shell", ""))
         matcher = h["matcher"]
         if matcher and tool == "deepseek":
             matcher = matcher.lower()  # its tools are named bash, edit, write ...
         if matcher == "Bash" and tool == "hermes":
             matcher = "terminal"
-        group = {"hooks": [{k: v for k, v in {**h, "command": wrapped}.items() if k not in ("event", "matcher")}]}
+        group = {"hooks": [{k: v for k, v in {**h, "command": wrapped}.items() if k not in ("event", "matcher", "shell")}]}
         if matcher:
             group["matcher"] = matcher
         out.setdefault(h["event"], []).append(group)
@@ -319,18 +398,21 @@ def merge(old, new):
         new = new or {}
         return {k: merge(old.get(k), new.get(k)) for k in {**old, **new}}
     if isinstance(old, list) and isinstance(new, (list, type(None))):
-        ours = str(REPO / "hook.py")
-        return [x for x in old if ours not in json.dumps(x) and x not in (new or [])] + (new or [])
+        return [x for x in old if HOOK not in json.dumps(x, ensure_ascii=False) and x not in (new or [])] + (new or [])
     return old if new is None else new
 
 
 def rulesync():
-    exe = STATE / "rulesync-53.1.0"
+    exe = STATE / ("rulesync-53.1.0" + ".exe" * WIN)
     if not exe.exists():
-        print("downloading rulesync 53.1.0 (80 MB, once)", file=sys.stderr)
+        arm = platform.machine().lower() in ("arm64", "aarch64")
+        build = "windows-x64.exe" if WIN else f"{sys.platform}-{'arm64' if arm else 'x64'}"
+        if build not in RULESYNC_SHA:
+            sys.exit(f"rulesync has no build for {build}")
+        print("downloading rulesync 53.1.0 (80-100 MB, once)", file=sys.stderr)
         STATE.mkdir(parents=True, exist_ok=True)
-        data = urllib.request.urlopen(RULESYNC_URL, timeout=600).read()
-        if hashlib.sha256(data).hexdigest() != RULESYNC_SHA:
+        data = urllib.request.urlopen(RULESYNC_URL + build, timeout=600).read()
+        if hashlib.sha256(data).hexdigest() != RULESYNC_SHA[build]:
             sys.exit("rulesync download does not match its pinned checksum; nothing was written")
         exe.write_bytes(data)
         exe.chmod(0o755)
@@ -342,19 +424,31 @@ def convert(stage, tool, inv, features):
     src = stage / ".claude"
     src.mkdir(parents=True)
     settings = {"permissions": {k: v for k, v in inv["perms"].items() if v}, "hooks": hook_groups(inv, tool)}
-    (src / "settings.json").write_text(json.dumps(settings, ensure_ascii=False))
-    (stage / ".claude.json").write_text(json.dumps({"mcpServers": inv["mcp"]}))
+    save(src / "settings.json", json.dumps(settings, ensure_ascii=False))
+    servers = {k: server_from_windows(v) for k, v in inv["mcp"].items()} if DISTRO else inv["mcp"]
+    save(stage / ".claude.json", json.dumps({"mcpServers": servers}))
     for c in inv["commands"]:
         dest = src / c.relative_to(CLAUDE)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(c, dest)
     env = {k: v for k, v in os.environ.items() if not re.search(r"^(CLAUDE_|HERMES_HOME|KIMI_CODE_HOME|PI_|GROK_|COPILOT_)", k)}
     r = subprocess.run([str(rulesync()), "convert", "--from", "claudecode", "--to", TARGETS[tool].rs, "--global", "--features", ",".join(features)],
-                       cwd=stage, env={**env, "HOME": str(stage)}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                       cwd=stage, env={**env, "HOME": str(stage), "USERPROFILE": str(stage)}, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     shutil.rmtree(src)
     (stage / ".claude.json").unlink()
     if r.returncode:
         raise RuntimeError(f"rulesync failed for {tool}: {(r.stderr or r.stdout)[-800:]}")
+
+
+def copy_in(stage, rel, src):
+    """Stand-in for a link: those need administrator rights on Windows, and Windows sandboxes cannot read WSL."""
+    if (DEST / rel / "SKILL.md").exists() and not (DEST / rel / MARK).exists():
+        return  # the user's own skill of that name
+    # ponytail: a file deleted in the source stays in the copy; nothing refers to it any more
+    shutil.copytree(src, stage / rel, dirs_exist_ok=True, ignore_dangling_symlinks=True,
+                    ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+    save(stage / rel / MARK, f"Copied by harness-port from {src}. Change it there, then run `port.py apply` again.\n")
 
 
 def build(tool, inv, stage):
@@ -362,7 +456,7 @@ def build(tool, inv, stage):
     t = TARGETS[tool]
     stage.mkdir(mode=0o700)
     # rulesync never sees existing files: it overwrites other MCP servers and drops comments.
-    old = {rel: (HOME / rel).read_text() for rel in t.keep if (HOME / rel).exists()}
+    old = {rel: read(DEST / rel) for rel in t.keep if (DEST / rel).exists()}
     features = t.features.split()
     if tool == "codex" and "permissions" in features:
         # rulesync's Codex permission profile also changes who approves commands
@@ -376,7 +470,7 @@ def build(tool, inv, stage):
     def edit(rel, fn):
         f = stage / rel
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(fn(f.read_text() if f.exists() else ""))
+        save(f, fn(read(f) if f.exists() else ""))
 
     if tool == "hermes":
         # Hermes only takes context from pre_llm_call; hook.py limits it to the first turn.
@@ -384,7 +478,7 @@ def build(tool, inv, stage):
     dumps = lambda d: json.dumps(d, ensure_ascii=False, indent=2) + "\n"
     if tool == "antigravity":
         # Reading outside the workspace asks every time unless the path is allowed.
-        reads = [f"read_file({m['dir']})" for m in inv["memory"]] + [f"read_file({d['file']})" for d in inv["docs"]]
+        reads = [f"read_file({shown(m['dir'])})" for m in inv["memory"]] + [f"read_file({shown(d['file'])})" for d in inv["docs"]]
         def allow(s):
             d = json.loads(s or "{}")
             rules = d.setdefault("permissions", {}).setdefault("allow", [])
@@ -393,7 +487,7 @@ def build(tool, inv, stage):
         edit(".gemini/antigravity-cli/settings.json", allow)
         # The rest is read live from the folder a session starts in, see project.py. No PreToolUse:
         # its docs disagree on whether an empty answer there also skips the permission prompt.
-        call = lambda ev: {"type": "command", "command": f"/usr/bin/python3 {shlex.quote(str(REPO / 'hook.py'))} antigravity {ev} --project", "timeout": 60}
+        call = lambda ev: {"type": "command", "command": hook_command("antigravity", ev, "--project"), "timeout": 60}
         edit(".gemini/config/hooks.json", lambda s: dumps({**json.loads(s or "{}"), "harness-port": {
             **{ev: [call(ev)] for ev in ("SessionStart", "PreInvocation", "Stop")},
             "PostToolUse": [{"matcher": "*", "hooks": [call("PostToolUse")]}]}}))
@@ -415,19 +509,21 @@ def build(tool, inv, stage):
     if tool in ("opencode", "pi"):
         rel = {"opencode": ".config/opencode/plugins/harness-port.js", "pi": ".pi/agent/extensions/harness-port.ts"}[tool]
         hooks = {k: v for k, v in hook_groups(inv, tool).items() if k in EVENTS[tool].split()}
-        edit(rel, lambda _: f"import {{ {tool} }} from {json.dumps(str(REPO / 'bridge.mjs'))};\n"
+        bridge = REPO / "bridge.mjs"
+        bridge = bridge.as_uri() if WIN else "file:" + shown(bridge).replace("\\", "/") if DISTRO else str(bridge)
+        edit(rel, lambda _: f"import {{ {tool} }} from {json.dumps(bridge)};\n"
                             f"export default {tool}({json.dumps(hooks, ensure_ascii=False, indent=2)});\n")
-    if tool == "deepseek" and inv["hooks"] and (HOME / ".dsh/profiles/web/node_modules" / DSH_HOOKS).exists():
+    if tool == "deepseek" and inv["hooks"] and (DEST / ".dsh/profiles/web/node_modules" / DSH_HOOKS).exists():
         # Only written once the package is there: until then the entry could not load.
         edit(".dsh/harness-port-hooks.json", lambda _: dumps({"hooks": hook_groups(inv, tool)}))
-        current = (HOME / DSH_PATCH).read_text() if (HOME / DSH_PATCH).exists() else ""
+        current = read(DEST / DSH_PATCH) if (DEST / DSH_PATCH).exists() else ""
         edit(DSH_PATCH, lambda _: with_config(current, f"- insert:\n    - id: harness-port-hooks\n      name: '{DSH_HOOKS}'\n"
-                                              f"      config:\n        configPath: {HOME / '.dsh/harness-port-hooks.json'}\n", DSH_PATCH))
+                                              f"      config:\n        configPath: {shown(DEST / '.dsh/harness-port-hooks.json')}\n", DSH_PATCH))
     if tool == "copilot":
         # PascalCase event names switch Copilot to Claude's payload and matcher rules.
         edit(".copilot/hooks/harness-port.json", lambda _: dumps({"version": 1, "hooks": hook_groups(inv, tool)}))
     if t.doc:
-        current = (HOME / t.doc).read_text() if (HOME / t.doc).exists() else ""
+        current = read(DEST / t.doc) if (DEST / t.doc).exists() else ""
         if tool.startswith("trae") and not current:
             current = "---\nalwaysApply: true\n---\n"
         edit(t.doc, lambda _: with_block(current, instructions(inv, tool)))
@@ -441,30 +537,42 @@ def build(tool, inv, stage):
                 f"Run this only when the user explicitly asked for `{c.stem}`; never start it on your own.\n\n{body}"))
             if tool == "codex":
                 edit(f"{t.cmd}/{c.stem}/agents/openai.yaml", lambda _: "policy:\n  allow_implicit_invocation: false\n")
+    here, there = str(stage), shown(DEST).replace("\\", "/") if DISTRO else str(DEST)
     for f in stage.rglob("*"):  # rulesync bakes its HOME into some files
-        if f.is_file() and str(stage) in (s := f.read_text(errors="surrogateescape")):
-            f.write_text(s.replace(str(stage), str(HOME)), errors="surrogateescape")
+        if f.is_file():
+            s = new = read(f)
+            for form in (str, lambda p: p.replace("\\", "\\\\"), lambda p: p.replace("\\", "/")):  # plain, in JSON, as a URL
+                new = new.replace(form(here), form(there))
+            if new != s:
+                save(f, new)
 
     links = {}
-    if tool in NATIVE:
+    if DISTRO:
+        for m in inv["memory"]:
+            copy_in(stage, f"{MIRROR}/{m['dir'].parent.name}", m["dir"])
+    if tool in NATIVE and not DISTRO:  # from Windows they cannot see the Claude Code inside WSL
         return links
-    shared = HOME / (t.link or ".agents/skills")
+    shared = DEST / (t.link or ".agents/skills")
     for s in inv["skills"]:
-        if t.link or not s.resolve().is_relative_to((HOME / ".agents/skills").resolve()):
+        if t.link or DISTRO or not s.resolve().is_relative_to((HOME / ".agents/skills").resolve()):
             links[shared / s.name] = s
-    if t.link:
+    if t.link or DISTRO:
         links = {**{shared / n: HOME / ".agents/skills" / n for n in inv["shared"]}, **links}
     for p in inv["plugins"]:
         if p["skills"] and not plugin_commands(tool, p):
-            base = HOME / {"kimi": ".kimi-code/skills", "deepseek": ".dsh/skills", "opencode": ".config/opencode/skills",
+            base = DEST / {"kimi": ".kimi-code/skills", "deepseek": ".dsh/skills", "opencode": ".config/opencode/skills",
                            }.get(tool, t.link or ".agents/skills")
             links.update({base / s.name: s for s in p["skills"]})
+    if WIN or DISTRO:
+        for link, src in links.items():
+            copy_in(stage, link.relative_to(DEST), src)
+        return {}
     return links
 
 
 def plugin_commands(tool, p):
     """The target's own installer for a Claude-format plugin, if it has one."""
-    if not p["skills"]:
+    if not p["skills"] or DISTRO:  # those installers run on Windows, this does not
         return []
     slug = re.sub(r"^https://github\.com/|\.git$", "", p["url"])
     return {
@@ -481,7 +589,7 @@ def same(a, b):
     if a.read_bytes() == b.read_bytes():
         return True
     try:  # the tools rewrite their own JSON with other spacing
-        return a.suffix in (".json", ".jsonc") and json.loads(a.read_text()) == json.loads(b.read_text())
+        return a.suffix in (".json", ".jsonc") and json.loads(read(a)) == json.loads(read(b))
     except ValueError:
         return False
 
@@ -490,7 +598,7 @@ def changes(stage, links):
     """[(real path, staged file or link target)] for everything that differs."""
     out = []
     for f in sorted(stage.rglob("*")):
-        dest = HOME / f.relative_to(stage)
+        dest = DEST / f.relative_to(stage)
         if f.is_file() and not (dest.is_file() and same(dest, f)):
             out.append((dest, f))
     for link, target in sorted(links.items()):
@@ -518,8 +626,9 @@ def write(todo):
         elif dest.exists():
             entry["saved"] = str(backup / str(i))
             shutil.copy2(dest, entry["saved"])
+        entry["folders"] = [str(d) for d in dest.parents if not d.exists()]
         manifest.append(entry)
-        (backup / "manifest.json").write_text(json.dumps(manifest, indent=1))
+        save(backup / "manifest.json", json.dumps(manifest, indent=1))
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f".{dest.name}.harness-port")
         if src.is_dir():
@@ -529,7 +638,7 @@ def write(todo):
             os.chmod(tmp, dest.stat().st_mode & 0o777 if dest.exists() else 0o600)
         os.replace(tmp, dest)
         entry["after"] = digest(dest)
-    (backup / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    save(backup / "manifest.json", json.dumps(manifest, indent=1))
     return backup
 
 
@@ -538,7 +647,7 @@ def undo():
     if not done:
         sys.exit("nothing to undo")
     kept = 0
-    for e in reversed(json.loads(done[-1].read_text())):
+    for e in reversed(json.loads(read(done[-1]))):
         p = Path(e["path"])
         if digest(p) != e.get("after"):
             kept += 1
@@ -550,6 +659,9 @@ def undo():
             os.symlink(e["link"], p)
         elif e["saved"]:
             shutil.copy2(e["saved"], p)
+        for folder in e.get("folders", []):
+            if os.path.isdir(folder) and not os.listdir(folder):
+                os.rmdir(folder)
     done[-1].rename(done[-1].with_name("undone.json"))
     print(f"restored from {tilde(done[-1].parent)}" + (f", {kept} left alone" if kept else ""))
     print("plugins installed through each tool's own installer stay; remove them there")
@@ -568,7 +680,9 @@ def install_plugins(tool, inv):
     for p in inv["plugins"]:
         for c in plugin_commands(tool, p):
             try:
-                r = subprocess.run(c, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240, cwd=HOME)
+                # which(): Windows starts a .cmd file only by its full name
+                r = subprocess.run([shutil.which(c[0]) or c[0], *c[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=240, cwd=HOME)
                 text = (r.stdout + r.stderr).strip()
                 ok = r.returncode == 0 or "already" in text.lower()
             except (subprocess.TimeoutExpired, FileNotFoundError) as e:
@@ -586,18 +700,19 @@ def report(inv, tools):
     """One line per asset kind and target, then everything that did not move."""
     names = [TARGETS[t].name for t in tools]
     has = lambda t, f: f in TARGETS[t].features.split()
-    if_native = lambda fn: lambda t: "native" if t in NATIVE else fn(t)
+    native = set() if DISTRO else NATIVE  # from Windows they do not see the Claude Code inside WSL
+    if_native = lambda fn: lambda t: "native" if t in native else fn(t)
     events = {h["event"] for h in inv["hooks"]}
     partial = lambda t: "part" if t == "hermes" or events - set(EVENTS.get(t, " ".join(events)).split()) else "yes"
     row = {
-        f"CLAUDE.md ({len(inv['text'].encode())} B)": lambda t: "paste" if t == "cursor" else "native" if t == "grok" else "yes",
+        f"CLAUDE.md ({len(inv['text'].encode())} B)": lambda t: "paste" if t == "cursor" else "native" if t == "grok" and not DISTRO else "yes",
         f"Memory ({sum(m['count'] for m in inv['memory'])} files, {len(inv['memory'])} projects)": lambda t: "paste" if t == "cursor" else "shared",
         f"Project instructions ({len(inv['docs'])} files)": lambda t: "paste" if t == "cursor" else "pointer",
         f"Skills ({len(inv['skills'])})": if_native(lambda t: "yes"),
-        f"Commands ({len(inv['commands'])})": lambda t: "native" if t == "grok" else "no" if t == "trae-cn" else "as skill" if TARGETS[t].cmd else "yes",
-        f"MCP servers ({len(inv['mcp'])})": lambda t: "native" if t == "grok" else "yes" if has(t, "mcp") else "no",
-        f"Hooks ({len(inv['hooks'])})": if_native(lambda t: "no" if t == "trae-cn" else partial(t)),
-        f"Allow rules ({sum(map(len, inv['perms'].values()))})": lambda t: "native" if t == "grok" else "yes" if has(t, "permissions") else "no",
+        f"Commands ({len(inv['commands'])})": lambda t: if_native(lambda t: "no")(t) if t == "grok" else "no" if t == "trae-cn" else "as skill" if TARGETS[t].cmd else "yes",
+        f"MCP servers ({len(inv['mcp'])})": lambda t: "native" if t == "grok" and not DISTRO else "yes" if has(t, "mcp") else "no",
+        f"Hooks ({len(inv['hooks'])})": if_native(lambda t: "no" if t in ("trae-cn", *NATIVE) else partial(t)),
+        f"Allow rules ({sum(map(len, inv['perms'].values()))})": lambda t: "native" if t == "grok" and not DISTRO else "yes" if has(t, "permissions") else "no",
         f"Plugins ({sum(bool(p['skills']) for p in inv['plugins'])} portable)": if_native(lambda t: "yes" if any(plugin_commands(t, p) for p in inv["plugins"]) else "skills only"),
     }
     out = ["| Asset | " + " | ".join(names) + " |", "|---" * (len(tools) + 1) + "|"]
@@ -630,7 +745,7 @@ def report(inv, tools):
     for f in inv["other"]:
         note(f"~/.claude/{f}", "UNKNOWN to this tool, check by hand" if not f.startswith((".i-have-adhd", ".ponytail", "statusline", "settings.json.bak"))
              else "belongs to a plugin or to the status line")
-    note(f"Past conversations ({inv['transcripts']})", "stay in ~/.claude/projects as readable JSONL; no target can resume them all")
+    note(f"Past conversations ({inv['transcripts']})", "stay in ~/.claude/projects; `chats.py` finds them and turns them into Markdown for any tool")
     note("claude.ai connectors and synced skills", "tied to the claude.ai account, not stored on this machine")
     if "grok" in tools and "SessionStart" in events:
         note("Grok Build", "runs SessionStart hooks but never shows their text to the model")
@@ -645,8 +760,8 @@ def report(inv, tools):
     no_mcp = [TARGETS[t].name for t in tools if t not in NATIVE and not has(t, "mcp")]
     if no_mcp and inv["mcp"]:
         note(f"MCP servers in {', '.join(no_mcp)}", "add them in the app's own settings screen")
-    codex = HOME / ".codex/config.toml"
-    if "codex" in tools and codex.exists() and re.search(r'^\s*wire_api\s*=\s*"chat"', codex.read_text(), re.M):
+    codex = DEST / ".codex/config.toml"
+    if "codex" in tools and codex.exists() and re.search(r'^\s*wire_api\s*=\s*"chat"', read(codex), re.M):
         note("Codex", 'will not start: ~/.codex/config.toml has wire_api = "chat", which current versions reject. Not caused or changed by this tool; '
              'it has to be "responses", and the provider has to support that API')
     for t in tools:
@@ -655,7 +770,14 @@ def report(inv, tools):
             note(f"{TARGETS[t].name} hooks", f"no counterpart for {', '.join(sorted(lost))}")
     if "cursor" in tools:
         note("Cursor", f"keeps user rules in its settings screen; paste {tilde(STATE / 'cursor-user-rules.md')} there")
+    if WIN or DISTRO:
+        note("Skills", "are copies, because Windows links need administrator rights; run `port.py apply` again after changing one")
+    if DISTRO:
+        note("Memory", "the apps get a copy they can read and the path in WSL for writing; run `port.py apply` again to refresh the copy")
+        note("Plugins", "only their skills were copied; the apps' own plugin installers have to be run on Windows")
     out += ["", "One-time steps only you can do:", ""]
+    if "codex" in tools and DISTRO:
+        out.append("- Codex: for projects inside WSL set Settings > agent to WSL and restart it; its Windows sandbox is refused access to WSL files")
     if "codex" in tools:
         out.append("- Codex: run `/hooks` once and trust the hooks; it skips untrusted ones")
     if "hermes" in tools:
@@ -664,21 +786,55 @@ def report(inv, tools):
     return "\n".join(out)
 
 
+def installed(probe):
+    for p in probe.split("|"):
+        if p.startswith("AppData"):
+            found = (WIN or DISTRO) and any(DEST.glob(p))
+        elif p.startswith("/"):
+            found = os.path.exists(p)
+        elif DISTRO:
+            found = any((DEST / rel).exists() for rel in (f"AppData/Roaming/npm/{p}.cmd", f".local/bin/{p}.exe"))
+        else:  # WSL also finds the commands of Windows, which use the other home
+            found = (shutil.which(p) or "/mnt/").startswith("/mnt/") is False
+        if found:
+            return True
+    return False
+
+
+def windows_home():
+    shell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:USERPROFILE"
+    path = subprocess.run([shell, "-NoProfile", "-Command", ask], capture_output=True, cwd="/mnt/c", timeout=60).stdout.decode().strip()
+    return subprocess.run(["wslpath", "-u", path], capture_output=True, text=True, check=True).stdout.strip()
+
+
 def main():
+    global DEST, DISTRO
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("action", nargs="?", default="plan", choices=["plan", "apply", "undo"])
     ap.add_argument("--to", help="comma-separated targets; default: every one installed. " + ", ".join(TARGETS))
     ap.add_argument("--diff", action="store_true", help="show the full diff of files that already exist")
     ap.add_argument("--no-plugins", action="store_true", help="do not run the targets' plugin installers")
+    ap.add_argument("--windows", nargs="?", const="auto", metavar="HOME", help="inside WSL: write to the Windows user folder (found by itself)")
     a = ap.parse_args()
     if a.action == "undo":
         return undo()
-    tools = a.to.split(",") if a.to else [k for k, t in TARGETS.items() if (Path(t.probe).exists() if "/" in t.probe else shutil.which(t.probe))]
+    if a.windows:
+        DISTRO = os.environ.get("WSL_DISTRO_NAME", "")
+        if not DISTRO:
+            sys.exit("--windows is for use inside WSL; on Windows itself leave it out")
+        DEST = Path(windows_home() if a.windows == "auto" else a.windows).resolve()
+    tools = a.to.split(",") if a.to else [k for k, t in TARGETS.items() if installed(t.probe)]
+    if not tools:
+        sys.exit("no supported tool found here; name one with --to" + ", or add --windows for the apps installed on Windows" * bool(
+            os.environ.get("WSL_DISTRO_NAME") and not DISTRO))
     if unknown := set(tools) - set(TARGETS):
         sys.exit(f"unknown target: {', '.join(unknown)}")
     inv = scan()
     rulesync()
-    if a.action == "apply" and "deepseek" in tools and inv["hooks"] and not a.no_plugins:
+    if a.action == "apply" and "deepseek" in tools and inv["hooks"] and not a.no_plugins and not DISTRO:
         install_dsh_hooks()
     with tempfile.TemporaryDirectory(prefix="harness-port-") as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         tmp = Path(tmp).resolve()
@@ -695,11 +851,15 @@ def main():
         for t in tools:
             found = changes(tmp / t, built[t])
             print(f"{TARGETS[t].name}: {len(found) or 'no'} change{'' if len(found) == 1 else 's'}")
+            copied = []
             for dest, src in found:
                 if src.is_dir():
                     continue
-                before = dest.read_text().splitlines() if dest.exists() else []
-                diff = list(difflib.unified_diff(before, src.read_text().splitlines(), lineterm=""))[2:]
+                if root := next((p for p in src.parents if (p / MARK).is_file()), None):
+                    copied.append(DEST / root.relative_to(tmp / t))
+                    continue
+                before = read(dest).splitlines() if dest.exists() else []
+                diff = list(difflib.unified_diff(before, read(src).splitlines(), lineterm=""))[2:]
                 lost = sum(d.startswith("-") for d in diff)
                 print(f"  {'edit' if before else 'new '} {tilde(dest)}" + (f"  (+{sum(d.startswith('+') for d in diff)} -{lost} lines)" if before else ""))
                 if a.diff and before:
@@ -707,14 +867,17 @@ def main():
             linked = [d.parent for d, s in found if s.is_dir()]
             for parent in sorted(set(linked)):
                 print(f"  link {linked.count(parent)} skills into {tilde(parent)}")
+            roots = [d.parent for d in set(copied)]
+            for parent in sorted(set(roots)):
+                print(f"  copy {roots.count(parent)} folders into {tilde(parent)}")
             todo.update(found)
         text = report(inv, tools)
         print("\n" + text)
         if a.action == "plan":
             return print("\nPreview only, nothing was written. Run `port.py apply` to write it.")
         STATE.mkdir(parents=True, exist_ok=True)
-        (STATE / "cursor-user-rules.md").write_text(instructions(inv, "cursor"))
-        (STATE / "report.md").write_text(text + "\n")
+        save(STATE / "cursor-user-rules.md", instructions(inv, "cursor"))
+        save(STATE / "report.md", text + "\n")
         if todo:
             print(f"\nwrote {len(todo)} files and links; backup in {tilde(write(list(todo.items())))}")
         if not a.no_plugins:
