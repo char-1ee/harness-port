@@ -1,6 +1,6 @@
 # harness-port
 
-把这台 Mac 上的 Claude Code 配置一条命令接到其他编程智能体(coding agent)上,给自己用。
+把这台电脑上的 Claude Code 配置一条命令接到其他编程智能体(coding agent)上,给自己用。支持 macOS、Linux、WSL2 和 Windows。
 
 适合的情况:Claude Code 继续用,同时想在 Codex、OpenCode 等工具里用上同一套规则、记忆、技能和 hooks。
 
@@ -26,7 +26,33 @@ python3 port.py undo
 
 常用参数:`--to codex,opencode` 只处理指定工具(默认处理所有已安装的);`--diff` 显示已有文件的完整改动(密钥会遮盖);`--no-plugins` 不装插件。
 
-只依赖 macOS 自带的 Python 3.9。第一次运行会下载 [rulesync](https://github.com/dyoshikawa/rulesync) 53.1.0(开源的配置格式转换工具,80 MB,校验固定的 SHA-256)。目前只支持 Apple 芯片的 Mac。
+只依赖 Python 3.9 或更新版本。第一次运行会下载 [rulesync](https://github.com/dyoshikawa/rulesync) 53.1.0(开源的配置格式转换工具,80–100 MB,校验固定的 SHA-256)。
+
+## 选哪条命令
+
+看 Claude Code 装在哪、目标工具装在哪:
+
+| Claude Code | 目标工具 | 命令 |
+|---|---|---|
+| macOS | macOS | `python3 port.py` |
+| Linux 或 WSL2 | 同一个 Linux 里 | `python3 port.py` |
+| WSL2 | Windows 应用(Codex、Antigravity 等) | 在 WSL 里运行 `python3 port.py --windows` |
+| Windows | Windows | 在 PowerShell 里运行 `python port.py` |
+
+后面都可以接 `apply`,例如 `python3 port.py apply --windows`。写入前先退出目标应用,否则它可能用内存里的旧配置覆盖新配置。
+
+### WSL2 里的 Claude Code → Windows 应用
+
+- **记忆**:Codex 在 Windows 上的沙箱是另一个系统账户,读 WSL 里的文件会被拒绝。所以除了 WSL 里的原路径,还会在 `C:\Users\<你>\.harness-port\memory` 放一份只读用的副本。改了记忆后重新 `apply` 来刷新。
+- **技能**:复制到 Windows 的 `.agents\skills`,不用软链接。你自己已有的同名技能不会被覆盖。
+- **hooks 和 MCP 服务器**:由 `wsl.exe` 启动,仍在 WSL 里运行,Windows 上不用装 Node 或 Python。
+- **插件**:只复制其中的技能。
+- **Codex 处理 WSL 里的项目**时,要在 Settings 里把 agent 切到 WSL 并重启,原因同第一条。
+- Windows 用户目录会自动找到;找错时用 `--windows /mnt/c/Users/<名字>` 指定。
+
+### 原生 Windows
+
+技能是复制的,因为 Windows 创建软链接需要管理员权限。hook 命令和 Claude Code 一样用 Git Bash 运行,没有安装时用 PowerShell。
 
 ## 名词
 
@@ -42,7 +68,7 @@ python3 port.py undo
 | `~/.claude/CLAUDE.md` | 复制到各工具的用户级指令文件,放在带标记的区块里。区块之外的内容不动 |
 | 记忆 | 不复制。指令文件里放一张「工作目录 → 索引路径」的表,让模型先读索引再按需读笔记。所有工具读写同一份 |
 | 项目里的 `CLAUDE.md`、`CLAUDE.local.md`、过大的 `AGENTS.md` | 同样用表格指路。超过 24 KB 的注明「先看标题再读需要的部分」 |
-| 技能 | 软链接到 `~/.agents/skills`,大多数工具都读这个目录;Hermes、Trae 链接到它们自己的目录 |
+| 技能 | 软链接到 `~/.agents/skills`,大多数工具都读这个目录;Hermes、Trae 链接到它们自己的目录。写到 Windows 时改为复制 |
 | 斜杠命令(slash command) | 有对应功能的转成命令;没有的转成技能,并禁止模型自己触发 |
 | MCP 服务器、允许规则 | rulesync 转换,再由 `port.py` 合并进已有配置 |
 | hooks | 命令原样保留,外面包一层 `hook.py`,负责翻译输入输出格式。OpenCode 和 Pi 没有命令式 hook,由 `bridge.mjs` 补上 |
@@ -70,7 +96,7 @@ Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,�
 - **Antigravity** 桌面应用和命令行分开存免确认规则,`apply` 只写命令行那份。应用里要在 Settings > Permissions 手动添加。
 - **Antigravity** 不运行项目里的 `PreToolUse` hook(工具执行前的检查)。工具执行后的 hook 输出要到下一次调用模型时才送到,因为它的接口只允许整个替换工具结果。
 - **Cursor** 的用户规则存在设置界面里,需要手动粘贴 `~/.local/state/harness-port/cursor-user-rules.md`。
-- `~/.claude/CLAUDE.md` 是复制的,改了之后要重新 `apply`。记忆和技能是同一份,不用。
+- `~/.claude/CLAUDE.md` 是复制的,改了之后要重新 `apply`。记忆和技能是同一份,不用;写到 Windows 的副本除外。
 
 ## 测试
 
@@ -78,7 +104,9 @@ Grok Build 和 Cursor 会直接读取 Claude Code 的 hooks、技能和插件,�
 python3 test_port.py
 ```
 
-在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复,以及 Antigravity 在普通目录、子目录和 worktree 里各加载哪些项目配置。
+在临时目录里造一套假配置,检查:已有配置不丢、重复执行不产生改动、撤销后逐字节恢复,以及 Antigravity 在普通目录、子目录和 worktree 里各加载哪些项目配置。在 Linux 上还会检查 WSL2 → Windows。每次推送都会在 macOS、Linux 和 Windows 上各跑一遍。
+
+实测过的范围:Codex 0.167 的 Windows 版连本地假模型,确认指令文件、记忆副本、技能、hook 输出和 MCP 服务器都能用。其余工具在 Linux 和 Windows 上只检查了生成的文件,没有逐个启动。
 
 ```bash
 HOME=/path/to/isolated/home python3 e2e.py
