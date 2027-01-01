@@ -73,15 +73,29 @@ python3 chats.py find 关键词1 关键词2
 
 ### 在 Antigravity 里续聊
 
-先完全退出 Antigravity(包括时钟旁边的图标),然后:
+**一句话导入。** 先装一次技能(Claude Code 在 WSL2、Antigravity 在 Windows 时加 `--windows`):
 
 ```bash
-python3 to_antigravity.py ID
+python3 to_antigravity.py install --windows
 ```
 
-重新打开 Antigravity,对话就在侧边栏里。Claude Code 在 WSL2、Antigravity 在 Windows 时加 `--windows`。`--all` 放入全部 Chat 对话,`--dry-run` 只预览,`undo` 取出来(你续聊过的会保留)。重复运行不会产生重复。
+之后在 Antigravity 里新建对话,运行位置选 **This computer**(选 Remote 会跑在云端,碰不到本机文件),然后直接说:
 
-2027-01-01 在 Windows 版 Antigravity 2.43.1 上用真实账号实测过:每一轮都在,模型能答出只在历史工具结果里出现过的内容。它写的是 Antigravity 未公开的存储格式,遇到不认识的版本会停下,不写任何东西。
+> 把我和 Claude 关于赛博朋克 2077 的聊天都导入进来
+
+它会列出标题和日期,等你确认后导入,对话立刻出现在侧边栏,不用重启。它要在沙箱外运行两三条命令,按你的权限设置可能会请你批准。只想查内容、不想导入时,说「我和 Claude 聊过的 X 是怎么说的」,它会把对话读进当前会话。移动了这个仓库的位置后要重新 `install`。
+
+**自己运行命令。** 从终端导入时,对话在 Antigravity 下次启动后出现:
+
+```bash
+python3 to_antigravity.py --windows --dry-run --match 2077 赛博朋克
+```
+
+`--match` 按标题和内容查找,含任意一个词就算;也可以直接给 ID,或用 `--all` 放入全部 Chat 对话。去掉 `--dry-run` 才会写入。重复运行不会产生重复。
+
+`undo` 会取出导入过的**所有**对话,只保留你续聊过的;要先完全退出 Antigravity。只想删某一个,在应用里删就行。
+
+2027-01-01 在 Windows 版 Antigravity 2.43.1 上用真实账号实测过:一句话导入 8 个对话,立刻出现在侧边栏;模型能答出只在历史工具结果里出现过的内容。它写的是 Antigravity 未公开的存储格式,遇到不认识的版本会停下,不写任何东西。
 
 ### 在 Codex 里续聊
 
