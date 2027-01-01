@@ -31,7 +31,7 @@ python3 port.py undo
 
 恢复最近一次 `apply` 之前的文件。之后被你改过的文件不动,只告诉你原件在哪。插件不会被卸载。
 
-常用参数:`--to codex,opencode` 只处理指定工具(默认处理所有已安装的);`--diff` 显示已有文件的完整改动(密钥会遮盖);`--no-plugins` 不装插件。
+常用参数:`--to codex,opencode` 只处理指定工具(默认处理所有已安装的);`--diff` 显示已有文件的完整改动(密钥会遮盖);`--no-plugins` 不装插件;`--only memory` 只搬记忆,不动 MCP、hooks、技能和设置。
 
 只依赖 Python 3.9 或更新版本。第一次运行会下载 [rulesync](https://github.com/dyoshikawa/rulesync) 53.1.0(开源的配置格式转换工具,80–100 MB,校验固定的 SHA-256)。
 
@@ -148,6 +148,7 @@ python3 chats.py export ~/claude-chats
 ## 名词
 
 - **记忆(memory)**:Claude Code 自动写在 `~/.claude/projects/<项目>/memory/` 里的笔记。`MEMORY.md` 是索引,每条笔记一个文件。
+- **挑选过的记忆**:如果有 `~/.agents/memory/<项目>/`(结构同上,目录名也同上),就只用它,不用 Claude 自己的那份。适合先删掉过期的和只对 Claude Code 有意义的笔记。它的索引会直接写进各工具的指令文件。
 - **hook**:在会话开始、工具执行后等时刻自动运行的命令,它的输出可以传给模型。
 - **MCP 服务器**:给模型提供额外工具的外部程序。
 - **技能(skill)**:一个带 `SKILL.md` 的目录,模型在需要时读取。

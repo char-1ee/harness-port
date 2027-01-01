@@ -5,6 +5,9 @@
     port.py apply       back up, write, install plugins
     port.py undo        put back the files the last apply changed
     port.py --windows   inside WSL: for the apps installed on Windows, not in WSL
+    port.py --only memory   nothing but the memory; no MCP servers, hooks, skills, settings
+
+If ~/.agents/memory exists, its folders are used instead of Claude's own memory.
 
 Runs on macOS, Linux, WSL2 and Windows.
 Every target is generated inside a throwaway HOME first and then compared with
@@ -35,6 +38,7 @@ DEST, DISTRO = HOME, ""  # the home that is written to; --windows makes it the W
 REPO = Path(__file__).resolve().parent
 STATE = HOME / ".local/state/harness-port"
 CLAUDE = HOME / ".claude"
+CURATED = HOME / ".agents/memory"  # memory you have picked and edited for the other tools, one folder per project, named as in ~/.claude/projects
 RULESYNC_URL = "https://github.com/dyoshikawa/rulesync/releases/download/v53.1.0/rulesync-"
 RULESYNC_SHA = {
     "darwin-arm64": "99190a3be725eaa82764bb37566ebc5cb5921dc9dc2cdb2626f04e4c5ea59e50",
@@ -202,15 +206,16 @@ def scan():
     live = [p for p in projects if p.is_dir()]
 
     memory = []
-    for d in sorted(CLAUDE.glob("projects/*/memory")):
+    curated = CURATED.is_dir()
+    for d in sorted(CURATED.glob("*") if curated else CLAUDE.glob("projects/*/memory")):
         n = len(list(d.glob("*.md")))
         if not n:
             continue
-        key = d.parent.name
+        key = d.name if curated else d.parent.name
         where = [p for p in projects if os.path.normcase(re.sub(r"[^A-Za-z0-9]", "-", str(p))) == os.path.normcase(key)]
         # A project folder that has since moved keeps its memory under the old name.
         moved = [q for p in where if not p.is_dir() for q in live if q.name == p.name]
-        memory.append({"dir": d, "count": n, "where": moved or where, "moved": bool(moved)})
+        memory.append({"dir": d, "key": key, "count": n, "where": moved or where, "moved": bool(moved)})
 
     # Known projects, their parents, and their direct children (not ~ itself: listing
     # Desktop or Documents would trigger macOS privacy prompts).
@@ -276,7 +281,7 @@ def scan():
                         "skills": sorted(f.parent for f in root.glob("skills/*/SKILL.md"))})
 
     return {
-        "text": read(CLAUDE / "CLAUDE.md") if (CLAUDE / "CLAUDE.md").exists() else "",
+        "curated": curated, "text": read(CLAUDE / "CLAUDE.md") if (CLAUDE / "CLAUDE.md").exists() else "",
         "memory": memory, "docs": docs, "project_skills": skills_in_project, "project_allow": allow_in_project, "project_hooks": hooks_in_project,
         "skills": sorted(d for d in CLAUDE.glob("skills/*") if (d / "SKILL.md").exists()),
         "shared": {d.name for d in HOME.glob(".agents/skills/*")},
@@ -312,13 +317,17 @@ def instructions(inv, tool):
                 "your context, then open only the "
                 "topic files it links to that matter for the task. Notes were true when written: check that a file, flag or "
                 "function still exists before relying on it. When asked to remember something, add a topic file in the same folder "
-                "in the same format and one line in the index. Claude Code reads the same files.", ""]
+                "in the same format and one line in the index." + " Claude Code reads the same files." * (not inv["curated"]), ""]
         if DISTRO:
             out += ["A Windows sandbox usually may not read files in WSL. The last column is a copy it can read, as old as the last "
                     "`port.py apply`. Never write to the copy.", ""]
         out += ["| Working directory | Memory index |" + " Copy to read from Windows |" * bool(DISTRO), "|---|---|" + "---|" * bool(DISTRO)]
-        out += [f"| {', '.join(map(str, m['where'])) or m['dir'].parent.name} | {m['dir'] / 'MEMORY.md'} |"
-                + f" {shown(DEST / MIRROR / m['dir'].parent.name / 'MEMORY.md')} |" * bool(DISTRO) for m in inv["memory"]]
+        out += [f"| {', '.join(map(str, m['where'])) or m['key']} | {m['dir'] / 'MEMORY.md'} |"
+                + f" {shown(DEST / MIRROR / m['key'] / 'MEMORY.md')} |" * bool(DISTRO) for m in inv["memory"]]
+        if inv["curated"]:  # picked by hand, so short enough to be there without a first read
+            out += ["", "What the indexes say today:"]
+            for m in inv["memory"]:
+                out += ["", f"{', '.join(map(str, m['where'])) or m['key']}:", "", read(m["dir"] / "MEMORY.md").strip()]
     if inv["docs"]:
         out += ["", "## Project instructions", "",
                 "Before working in a directory, read every file listed for it and for its parents unless it is already in your "
@@ -455,6 +464,13 @@ def build(tool, inv, stage):
     """Fill `stage` with the finished files for one target; return the links it needs."""
     t = TARGETS[tool]
     stage.mkdir(mode=0o700)
+    if inv["only"]:
+        if t.doc:
+            (stage / t.doc).parent.mkdir(parents=True, exist_ok=True)
+            save(stage / t.doc, with_block(read(DEST / t.doc) if (DEST / t.doc).exists() else "", instructions(inv, tool)))
+        for m in inv["memory"] if DISTRO else []:
+            copy_in(stage, f"{MIRROR}/{m['key']}", m["dir"])
+        return {}
     # rulesync never sees existing files: it overwrites other MCP servers and drops comments.
     old = {rel: read(DEST / rel) for rel in t.keep if (DEST / rel).exists()}
     features = t.features.split()
@@ -549,7 +565,7 @@ def build(tool, inv, stage):
     links = {}
     if DISTRO:
         for m in inv["memory"]:
-            copy_in(stage, f"{MIRROR}/{m['dir'].parent.name}", m["dir"])
+            copy_in(stage, f"{MIRROR}/{m['key']}", m["dir"])
     if tool in NATIVE and not DISTRO:  # from Windows they cannot see the Claude Code inside WSL
         return links
     shared = DEST / (t.link or ".agents/skills")
@@ -723,7 +739,7 @@ def report(inv, tools):
         note(f"MCP server {name}", why)
     for m in inv["memory"]:
         if m["moved"]:
-            note(f"Memory of {m['dir'].parent.name}", f"its folder has moved; now attached to {', '.join(tilde(w) for w in m['where'])}")
+            note(f"Memory of {m['key']}", f"its folder has moved; now attached to {', '.join(tilde(w) for w in m['where'])}")
     for r in inv["bad_perms"]:
         note(f"Allow rule {r}", "unbalanced quote, matches nothing useful; dropped")
     if inv["project_allow"]:
@@ -816,6 +832,7 @@ def main():
     ap.add_argument("action", nargs="?", default="plan", choices=["plan", "apply", "undo"])
     ap.add_argument("--to", help="comma-separated targets; default: every one installed. " + ", ".join(TARGETS))
     ap.add_argument("--diff", action="store_true", help="show the full diff of files that already exist")
+    ap.add_argument("--only", choices=["memory"], help="move just this")
     ap.add_argument("--no-plugins", action="store_true", help="do not run the targets' plugin installers")
     ap.add_argument("--windows", nargs="?", const="auto", metavar="HOME", help="inside WSL: write to the Windows user folder (found by itself)")
     a = ap.parse_args()
@@ -832,9 +849,12 @@ def main():
             os.environ.get("WSL_DISTRO_NAME") and not DISTRO))
     if unknown := set(tools) - set(TARGETS):
         sys.exit(f"unknown target: {', '.join(unknown)}")
-    inv = scan()
-    rulesync()
-    if a.action == "apply" and "deepseek" in tools and inv["hooks"] and not a.no_plugins and not DISTRO:
+    inv = {**scan(), "only": a.only}
+    if a.only:
+        inv.update(text="", docs=[], project_skills=[])
+    else:
+        rulesync()
+    if a.action == "apply" and "deepseek" in tools and inv["hooks"] and not a.no_plugins and not a.only and not DISTRO:
         install_dsh_hooks()
     with tempfile.TemporaryDirectory(prefix="harness-port-") as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         tmp = Path(tmp).resolve()
@@ -871,7 +891,7 @@ def main():
             for parent in sorted(set(roots)):
                 print(f"  copy {roots.count(parent)} folders into {tilde(parent)}")
             todo.update(found)
-        text = report(inv, tools)
+        text = report(inv, tools) if not a.only else f"{sum(m['count'] for m in inv['memory'])} memory files of {len(inv['memory'])} projects from {tilde(CURATED if inv['curated'] else CLAUDE)}"
         print("\n" + text)
         if a.action == "plan":
             return print("\nPreview only, nothing was written. Run `port.py apply` to write it.")
@@ -880,7 +900,7 @@ def main():
         save(STATE / "report.md", text + "\n")
         if todo:
             print(f"\nwrote {len(todo)} files and links; backup in {tilde(write(list(todo.items())))}")
-        if not a.no_plugins:
+        if not a.no_plugins and not a.only:
             for lines in pool.map(lambda t: install_plugins(t, inv), tools):
                 print("\n".join(lines)) if lines else None
 

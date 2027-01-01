@@ -71,7 +71,9 @@ def memory(cwd):
     """The index Claude Code would load: one per repository, shared by its worktrees."""
     _, main = repository(cwd)
     for d in dict.fromkeys([*([main] if main and main not in chain(cwd) else []), *reversed(chain(cwd))]):
-        f = HOME / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(d)) / "memory/MEMORY.md"
+        key = re.sub(r"[^A-Za-z0-9]", "-", str(d))
+        curated = HOME / ".agents/memory"  # see port.py
+        f = curated / key / "MEMORY.md" if curated.is_dir() else HOME / ".claude/projects" / key / "memory/MEMORY.md"
         if f.is_file():
             return f
 

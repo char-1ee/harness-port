@@ -255,7 +255,28 @@ def test_windows_from_wsl():
         assert snapshot(windows) == start and folders(windows) == start_folders, "undo did not restore the starting state"
 
 
+def test_only_picked_memory():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        make(home)
+        key = re.sub(r"[^A-Za-z0-9]", "-", str(home / "code/app"))
+        put(home, f".agents/memory/{key}/MEMORY.md", "- [Picked](picked.md) - PICKED HOOK\n")
+        put(home, f".agents/memory/{key}/picked.md", "body\n")
+        put(home, ".codex/AGENTS.md", "my own codex rule\n")
+        start = snapshot(home)
+        port(home, "apply", "--only", "memory", "--to", "codex,antigravity")
+        changed = {k for k, v in snapshot(home).items() if start.get(k) != v}
+        assert {Path(k).as_posix() for k in changed} == {".codex/AGENTS.md", ".gemini/GEMINI.md"}, changed
+        text = (home / ".codex/AGENTS.md").read_text(encoding="utf-8")
+        assert "my own codex rule" in text and "PICKED HOOK" in text and "note.md" not in text and "haiku" not in text
+        said = subprocess.run([sys.executable, str(REPO / "hook.py"), "antigravity", "SessionStart", "--project"], capture_output=True, text=True, encoding="utf-8",
+                              input=json.dumps({"workspacePaths": [str(home / "code/app")]}), env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)}).stdout
+        assert "PICKED HOOK" in said, said
+        port(home, "undo")
+        assert snapshot(home) == start
+
+
 if __name__ == "__main__":  # or name the ones to run
-    for name in sys.argv[1:] or ["test_hooks", "test_antigravity_project", "test_apply_and_undo", *["test_windows_from_wsl"] * (sys.platform == "linux")]:
+    for name in sys.argv[1:] or ["test_hooks", "test_antigravity_project", "test_apply_and_undo", "test_only_picked_memory", *["test_windows_from_wsl"] * (sys.platform == "linux")]:
         globals()[name]()
     print("ok on", platform.platform())
