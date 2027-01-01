@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """python3 test_to_antigravity.py: made-up chats into a made-up Antigravity folder.
 
-Checks what would hurt most if it broke: writing while the app runs or into storage
-it does not know, touching files that were there before, losing or reordering
-messages, and an undo that throws away a conversation continued in Antigravity.
+Checks what would hurt most if it broke: writing into storage it does not know,
+touching files that were there before, losing or reordering messages, importing
+more than was asked for, giving the app's token to anyone else, and an undo while
+the app runs or that throws away a conversation continued in Antigravity.
 """
 import contextlib
+import http.server
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import to_antigravity as t
@@ -93,13 +97,16 @@ def test_all():
                 assert "nothing was changed" in run(home, "--all", ok=False)
         before = tree(app)
         assert run(home, "--all", "--dry-run").count("would write") == 2
+        assert "aaaa0002  2026-03-01  Soup" in run(home, "--dry-run", "--match", "LEEK", "nowhere") and "kite" not in run(home, "--dry-run", "--match", "leek")
+        assert run(home, "--dry-run", "--match", "soup", "风筝").count("would write") == 2 and "no chat has" in run(home, "--match", "nowhere")
         t.running = lambda windows: True
-        assert "is running" in run(home, "--all", ok=False) and "is running" in run(home, "undo", ok=False)
+        assert "is running" in run(home, "undo", ok=False)
         t.running = lambda windows: False
         assert "fits 2" in run(home, "aaaa", ok=False) and "no such" in run(home, "cccc", ok=False)
         assert tree(app) == before and not t.DONE.exists()
 
-        assert run(home, "--all").count("written") == 2 and run(home, "AAAA0001").startswith("already there")
+        said = run(home, "--all")
+        assert said.count("written") == 2 and "when it next starts" in said and run(home, "AAAA0001").startswith("already there")
         assert {k: v for k, v in tree(app).items() if k in before} == before and len(tree(app)) == len(before) + 4
         file = next(Path(f) for f, n in json.loads(t.DONE.read_text()).items() if n == 5)
         assert (app / f"annotations/{file.stem}.pbtxt").read_text(encoding="utf-8") == 'title:"A \\"kite\\" \\\\ 风筝"'
@@ -121,6 +128,48 @@ def test_all():
         assert list(json.loads(t.DONE.read_text())) == [str(file)] and run(home, "aaaa0002").startswith("written")
 
 
+def test_open_app():
+    """The title goes to the running app, the token only to this machine."""
+    asked = []
+
+    class App(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append((self.path, self.headers["x-antigravity-csrf-token"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200 if self.headers["x-antigravity-csrf-token"] == 'a"b' else 403)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.environ.update(ANTIGRAVITY_LS_ADDRESS=f"127.0.0.1:{server.server_port}", ANTIGRAVITY_CSRF_TOKEN='a"b')
+    assert t.show("x", 'A "kite" \\ 风筝', False)
+    assert asked == [("/product.v1.ConversationService/UpdateConversation", 'a"b', {"conversationId": "x", "annotations": {"title": 'A "kite" \\ 风筝'}})]
+    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "old"
+    assert not t.show("x", "", False) and len(asked) == 2
+    for address in ("", "example.com:80", f"127.0.0.1:{server.server_port}@example.com", "127.0.0.1:1"):
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = address
+        assert not t.show("x", "", False)
+    del os.environ["ANTIGRAVITY_LS_ADDRESS"]
+    server.shutdown()
+
+
+def test_install():
+    with tempfile.TemporaryDirectory() as tmp:
+        run(Path(tmp), "install")
+        skill = (Path(tmp) / ".gemini/config/skills/claude-chats/SKILL.md").read_text(encoding="utf-8")
+        assert skill.startswith("---\nname: claude-chats\n") and sys.executable in skill and "{" not in skill
+        assert str(t.REPO / "to_antigravity.py") in skill and str(t.REPO / "chats.py") in skill and "wsl.exe" not in skill
+        if not t.WIN:
+            os.environ["WSL_DISTRO_NAME"] = "Some-Distro"
+            run(Path(tmp), "install", "--windows")
+            skill = (Path(tmp) / ".gemini/config/skills/claude-chats/SKILL.md").read_text(encoding="utf-8")
+            assert f"& 'wsl.exe' '-d' 'Some-Distro' '--exec' '{sys.executable}' '{t.REPO / 'to_antigravity.py'}' '--windows' --dry-run --match" in skill
+
+
 if __name__ == "__main__":
     test_all()
+    test_open_app()
+    test_install()
     print("ok")
