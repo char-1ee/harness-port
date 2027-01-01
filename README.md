@@ -93,7 +93,15 @@ python3 to_antigravity.py --windows --dry-run --match 2077 赛博朋克
 
 `--match` 按标题和内容查找,含任意一个词就算;也可以直接给 ID,或用 `--all` 放入全部 Chat 对话。去掉 `--dry-run` 才会写入。重复运行不会产生重复。
 
-`undo` 会取出导入过的**所有**对话,只保留你续聊过的;要先完全退出 Antigravity。只想删某一个,在应用里删就行。
+**以后的新内容。** 有了更新的导出,或者 Claude Code 会话又变长了,先退出 Antigravity,再运行:
+
+```bash
+python3 to_antigravity.py --windows update
+```
+
+它把导入过、之后又变长的对话更新到最新。你在 Antigravity 里续聊过的不会被覆盖,输出里标为 `kept, continued`。新开的对话用上面的方法导入,或者用 `--all` 一次补齐。
+
+`undo` 只列出导入过的对话;`undo ID` 取出某一个,`undo --all` 取出全部,都会保留你续聊过的,也都要先退出 Antigravity。
 
 2027-01-01 在 Windows 版 Antigravity 2.43.1 上用真实账号实测过:一句话导入 8 个对话,立刻出现在侧边栏;模型能答出只在历史工具结果里出现过的内容。它写的是 Antigravity 未公开的存储格式,遇到不认识的版本会停下,不写任何东西。
 
